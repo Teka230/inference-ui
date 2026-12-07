@@ -19,13 +19,29 @@ It is **not** a chatbot with branches. It is an event-driven headless interactio
 Requires Node.js >= 22.16.0 (zero npm dependencies, native `--experimental-strip-types`).
 
 ```sh
+npm run explorer
+# Optional headless examples and full integration suite (see below)
 npm test
 npm run example
 npm run example:iui2
 npm run example:live-ollama
-npm run explorer
 npm run explorer:ollama
 ```
+
+The simulated Explorer is standalone: clone this repository, use Node >= 22.16.0,
+then run `npm run explorer` and open http://127.0.0.1:8790. No model or sibling
+repository is loaded in simulated mode.
+
+For `npm test`, the full TypeScript check, and live integration examples, clone
+`inference-connect` and `inference-registry` as sibling directories. IUI-3B was
+qualified with Connect `28556af` and Registry `3012a91`. The simulated Explorer
+alone does not require these repositories.
+
+To exercise a local edit during an inference, select the architecture branch,
+start a run with prompt `approve` targeting **Analysis summary**, wait for the
+approval request, switch to **Surfaces**, edit the text and Apply. Return to
+**Runs & artifacts** and Approve. The simulated run completes; the newer local
+surface text remains intact. No real inference is executed in this mode.
 
 Strict TypeScript check (requires `tsc` + `@types/node` available in the environment):
 
@@ -44,6 +60,7 @@ npm run typecheck
 - [Qualification Report (IUI-2)](docs/QUALIFICATION-IUI-2.md)
 - [Qualification Report (IUI-2B 3-Brick E2E + Live Ollama)](docs/QUALIFICATION-IUI-2B-E2E.md)
 - [Qualification Report (IUI-3 Projection & Explorer)](docs/QUALIFICATION-IUI-3.md)
+- [Qualification Report (IUI-3B Explorer Hardening)](docs/QUALIFICATION-IUI-3B.md)
 
 ## License
 

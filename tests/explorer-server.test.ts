@@ -379,3 +379,40 @@ test('Explorer client is static, same-origin and free of unsafe DOM/JS sinks', (
   assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), 'index.html must not contain inline scripts');
   assert.ok(!/\son[a-z]+\s*=/i.test(html), 'index.html must not contain inline event handlers');
 });
+
+test('simulated run keeps a local edit made during approval and continues without overwriting it', async () => {
+  const { runtime, explorer, call } = await startExplorer({
+    dispatcher: (rt) => createSimulatedDispatcher(rt, { stepMs: 5, answer: 'alpha beta gamma delta' }),
+  });
+  try {
+    const rootId = (await call('GET', '/api/projection')).data.nodes[0].id;
+    const branchId = (await call('POST', '/api/branches', { name: 'edit-during-approval', fromNodeId: rootId })).data.branch.id;
+    const surface = (await call('POST', `/api/branches/${branchId}/surfaces`, {
+      surfaceKind: 'out', title: 'Summary',
+      descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [] } },
+      initialState: { text: '' },
+    })).data.surface;
+    const run = (await call('POST', `/api/branches/${branchId}/runs`, {
+      prompt: 'approve', targetSurfaceId: surface.id,
+    })).data.runId;
+    const paused = await waitFor(async () => {
+      const ws = (await call('GET', `/api/branches/${branchId}/workspace`)).data;
+      return ws.runs.find((r: any) => r.id === run && r.status === 'awaiting_approval') ? ws : null;
+    });
+    const current = paused.surfaces.find((s: any) => s.id === surface.id);
+    assert.equal(current.state.text, 'alpha beta');
+    const edit = await call('POST', `/api/branches/${branchId}/surfaces/${surface.id}/mutate`, {
+      statePatch: { text: 'user edit' }, expectedSurfaceRevision: current.revision, recordNode: true,
+    });
+    assert.equal(edit.status, 200);
+    const decision = await call('POST', `/api/runs/${run}/approval`, {
+      approvalId: `apr-${run}`, decision: 'approve',
+    });
+    assert.equal(decision.status, 200);
+    await waitFor(async () => runtime.getState().runs[run].status === 'completed');
+    assert.equal(runtime.getState().surfaces[surface.id].state.text, 'user edit');
+    assert.equal(runtime.getState().runs[run].outputText, 'alpha beta gamma delta');
+  } finally {
+    await explorer.close();
+  }
+});
