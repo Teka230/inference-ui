@@ -64,15 +64,34 @@ function seedRuntime(): InteractionRuntime {
     title: 'Analysis summary',
     descriptor: {
       mode: 'declarative',
-      dialect: 'iui-minimal/v1',
+      dialect: 'iui-declarative/v1',
       spec: {
-        blocks: [
-          { type: 'text', text: 'Run an inference on this branch to fill the summary.' },
-          { type: 'status', label: 'draft' },
+        fields: {
+          text: { type: 'text', maxLength: 16000 },
+          latency: { type: 'number', min: 0, max: 10000 },
+          priority: { type: 'choice', options: ['speed', 'quality'] },
+          strict: { type: 'boolean' },
+        },
+        components: [
+          { id: 'intro', type: 'text', text: 'Adjust the constraints, then explicitly request a new summary.' },
+          { id: 'constraints', type: 'row', children: [
+            { id: 'latency', type: 'input', label: 'Latency budget (ms)', key: 'latency' },
+            { id: 'priority', type: 'input', label: 'Priority', key: 'priority' },
+            { id: 'strict', type: 'input', label: 'Strict isolation', key: 'strict' },
+          ] },
+          { id: 'summary', type: 'input', label: 'Summary', key: 'text' },
+          { id: 'separator', type: 'divider' },
+          { id: 'reset', type: 'button', label: 'Clear summary', action: { kind: 'set', key: 'text', value: '' } },
+          { id: 'generate', type: 'button', label: 'Generate summary', action: {
+            kind: 'infer', prompt: 'Summarize the architecture tradeoffs.', contextKeys: ['latency', 'priority', 'strict'], target: 'self',
+          } },
+          { id: 'approval', type: 'button', label: 'Approval demo', action: {
+            kind: 'infer', prompt: 'approve architecture summary', contextKeys: ['priority'], target: 'self',
+          } },
         ],
       },
     },
-    initialState: { text: '' },
+    initialState: { text: '', latency: 800, priority: 'quality', strict: true },
     actor: user,
   });
 

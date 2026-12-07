@@ -259,3 +259,45 @@ test('workspace ignores late snapshot after unpinning and keeps the remaining br
   assert.equal(h.get('workspace-grid').children.length, 1);
   assert.equal(h.get('workspace-grid').children[0].getAttribute('data-branch-id'), 'A');
 });
+
+test('interactive renderer submits typed values and contextual button IDs only on explicit click', async () => {
+  const calls: { path: string; body: any }[] = [];
+  const interactive = { ...surface, descriptor: { dialect: 'iui-declarative/v1', spec: {
+    fields: { n: { type: 'number', min: 0, max: 10 }, flag: { type: 'boolean' }, choice: { type: 'choice', options: ['a', 'b'] } },
+    components: [
+      { id: 'literal', type: 'text', text: '<img src=x onerror=bad()>' },
+      { id: 'n', type: 'input', label: 'Number', key: 'n' },
+      { id: 'flag', type: 'input', label: 'Flag', key: 'flag' },
+      { id: 'choice', type: 'input', label: 'Choice', key: 'choice' },
+      { id: 'run', type: 'button', label: 'Generate', action: { kind: 'infer', prompt: 'Summarize', contextKeys: ['n'], target: 'none' } },
+    ],
+  } }, state: { n: 1, flag: false, choice: 'a' } };
+  const h = harness(async (path, init) => {
+    if (init.method === 'POST') { calls.push({ path, body: JSON.parse(init.body) }); return response({}); }
+    return response(path === '/api/projection' ? projection : { ...workspace('A'), surfaces: [interactive] });
+  });
+  h.evaluate('state.caps.runs = true');
+  await h.evaluate('refresh()');
+  const nodes = () => h.get('workspace').all();
+  assert.equal(calls.length, 0);
+  assert.match(h.get('workspace').text(), /<img src=x onerror=bad\(\)>/);
+  assert.ok(!nodes().some(e => e.tagName === 'IMG'));
+  nodes().find(e => e.getAttribute('aria-label') === 'Number')!.value = '4.5';
+  nodes().filter(e => e.tagName === 'BUTTON' && e.text() === 'Apply')[0].send('click');
+  await tick();
+  Object.assign(nodes().find(e => e.getAttribute('aria-label') === 'Flag')!, { checked: true });
+  nodes().filter(e => e.tagName === 'BUTTON' && e.text() === 'Apply')[1].send('click');
+  await tick();
+  nodes().find(e => e.getAttribute('aria-label') === 'Choice')!.value = 'b';
+  nodes().filter(e => e.tagName === 'BUTTON' && e.text() === 'Apply')[2].send('click');
+  await tick();
+  nodes().find(e => e.tagName === 'BUTTON' && e.text() === 'Generate')!.send('click');
+  await tick();
+  assert.deepEqual(calls.map(c => c.body), [
+    { componentId: 'n', expectedSurfaceRevision: 3, value: 4.5 },
+    { componentId: 'flag', expectedSurfaceRevision: 3, value: true },
+    { componentId: 'choice', expectedSurfaceRevision: 3, value: 'b' },
+    { componentId: 'run', expectedSurfaceRevision: 3 },
+  ]);
+  assert.ok(calls.every(c => c.path === '/api/branches/A/surfaces/surface-A/actions'));
+});

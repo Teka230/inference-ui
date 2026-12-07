@@ -427,7 +427,10 @@ function renderSurface(surface, branchId) {
   if (surface.mode === 'component-based') {
     card.append(el('div', { class: 'muted' }, `component ${surface.descriptor.componentId} — local edits trigger no inference`));
     renderStateEditor(card, surface, branchId);
-  } else if (surface.mode === 'declarative') {
+  } else if (surface.mode === 'declarative' && surface.descriptor.dialect === 'iui-declarative/v1') {
+    card.append(el('div', { class: 'muted' }, 'Interactive declarative surface · explicit actions only'));
+    card.append(renderDeclarative(surface, branchId));
+  } else if (surface.mode === 'declarative' && surface.descriptor.dialect === 'iui-minimal/v1') {
     card.append(el('div', { class: 'muted' }, `dialect ${surface.descriptor.dialect} — minimal safe preview, not a full A2UI renderer`));
     const blocks = Array.isArray(surface.descriptor.spec.blocks) ? surface.descriptor.spec.blocks : [];
     for (const block of blocks) {
@@ -439,6 +442,8 @@ function renderSurface(surface, branchId) {
     card.append(el('pre', {}, JSON.stringify(surface.state, null, 2)));
     card.append(el('div', { class: 'muted' }, 'Edit local state — no inference is triggered.'));
     renderStateEditor(card, surface, branchId);
+  } else if (surface.mode === 'declarative') {
+    card.append(el('div', { class: 'notice' }, 'Unsupported declarative dialect: metadata only.'));
   } else {
     card.append(
       el('div', { class: 'notice' }, 'Code-based surface: metadata only. Sandbox execution is disabled in IUI-3.'),
@@ -451,6 +456,67 @@ function renderSurface(surface, branchId) {
     );
   }
   return card;
+}
+
+function renderDeclarative(surface, branchId) {
+  const { fields, components } = surface.descriptor.spec;
+  const disabled = surface.status !== 'active';
+  const submit = (label, component, read, unavailable = false) => {
+    let busy = false;
+    const button = el('button', { disabled: disabled || unavailable, onclick: () => {
+      if (disabled || unavailable || busy) return;
+      busy = true;
+      button.disabled = true;
+      act(async () => {
+        const body = { componentId: component.id, expectedSurfaceRevision: surface.revision };
+        if (read) body.value = read();
+        await api('POST', `/api/branches/${encodeURIComponent(branchId)}/surfaces/${encodeURIComponent(surface.id)}/actions`, body);
+      }).finally(() => { busy = false; button.disabled = disabled || unavailable; });
+    } }, label);
+    return button;
+  };
+  const render = (c) => {
+    if (c.type === 'text') return el('p', { class: 'decl-text' }, c.text);
+    if (c.type === 'divider') return el('hr', {});
+    if (c.type === 'row' || c.type === 'column') return el('div', { class: `decl-${c.type}` }, c.children.map(render));
+    if (c.type === 'button') {
+      const infer = c.action.kind === 'infer';
+      return el('div', { class: 'decl-action' },
+        submit(c.label, c, null, infer && !state.caps.runs),
+        infer ? el('small', { class: 'muted decl-text' },
+          `Inference: ${c.action.prompt} · saved fields: ${c.action.contextKeys.join(', ') || 'none'} · target: ${c.action.target}`) :
+          el('small', { class: 'muted' }, 'Local change only'));
+    }
+    const value = surface.state[c.key];
+    if (c.type !== 'input') return el('div', { class: 'decl-value' },
+      el('span', { class: 'muted' }, c.label),
+      el('div', { class: c.type === 'metric' ? 'block-metric' : c.type === 'status' ? 'badge' : 'decl-text' }, String(value)));
+    const field = fields[c.key];
+    const props = { 'aria-label': c.label, disabled };
+    let control;
+    let read;
+    if (field.type === 'boolean') {
+      control = el('input', { ...props, type: 'checkbox' });
+      control.checked = value;
+      read = () => control.checked;
+    } else if (field.type === 'choice') {
+      control = el('select', props, field.options.map((v) => el('option', { value: v }, v)));
+      control.value = value;
+      read = () => control.value;
+    } else if (field.type === 'number') {
+      control = el('input', { ...props, type: 'number', min: field.min, max: field.max, step: 'any', value });
+      read = () => {
+        const n = Number(control.value);
+        if (!String(control.value).trim() || !Number.isFinite(n)) throw new Error('Enter a finite number');
+        return n;
+      };
+    } else {
+      control = el('textarea', { ...props, maxlength: field.maxLength, value });
+      read = () => control.value;
+    }
+    return el('div', { class: 'decl-input' }, el('label', {}, c.label, control), submit('Apply', c, read));
+  };
+  return el('div', { class: 'decl-column' }, components.map(render));
 }
 
 function renderStateEditor(card, surface, branchId) {
@@ -484,19 +550,27 @@ function renderSurfaces(root, ws) {
   const title = el('input', { placeholder: 'Surface title', 'aria-label': 'Surface title' });
   const mode = el('select', { 'aria-label': 'Surface mode' },
     el('option', { value: 'component-based' }, 'component-based'),
-    el('option', { value: 'declarative' }, 'declarative'),
+    el('option', { value: 'declarative' }, 'declarative (legacy)'),
+    el('option', { value: 'interactive' }, 'interactive declarative'),
     el('option', { value: 'code-based' }, 'code-based (metadata only)'));
   const init = el('textarea', { placeholder: 'Initial state as JSON (optional)', 'aria-label': 'Initial state' });
-  root.append(el('div', { class: 'card' }, el('h3', {}, 'Add surface'), el('div', { class: 'row' }, title, mode), init,
+  const spec = el('textarea', { 'aria-label': 'Interactive spec JSON', value: JSON.stringify({
+    fields: { text: { type: 'text', maxLength: 16000 } },
+    components: [{ id: 'note', type: 'input', key: 'text', label: 'Note' }],
+  }, null, 2) });
+  const schema = el('div', { hidden: true }, el('label', {}, 'Interactive spec JSON', spec));
+  mode.addEventListener('change', () => { schema.hidden = mode.value !== 'interactive'; });
+  root.append(el('div', { class: 'card' }, el('h3', {}, 'Add surface'), el('div', { class: 'row' }, title, mode), schema, init,
     el('button', { onclick: () => act(async () => {
       const name = title.value.trim() || 'Untitled surface';
-      const parsed = init.value.trim() ? JSON.parse(init.value) : {};
+      const parsed = init.value.trim() ? JSON.parse(init.value) : mode.value === 'interactive' ? { text: '' } : {};
       let descriptor;
       if (mode.value === 'component-based') descriptor = { mode: 'component-based', componentId: 'GenericPanel', props: {} };
       else if (mode.value === 'declarative') descriptor = { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [{ type: 'text', text: name }] } };
+      else if (mode.value === 'interactive') descriptor = { mode: 'declarative', dialect: 'iui-declarative/v1', spec: JSON.parse(spec.value) };
       else descriptor = { mode: 'code-based', runtime: 'none', sandboxPolicy: 'not-executed', entryRef: 'inline:explorer' };
       await api('POST', `/api/branches/${encodeURIComponent(ws.lane.branchId)}/surfaces`, {
-        surfaceKind: mode.value, title: name, descriptor, initialState: parsed,
+        surfaceKind: descriptor.mode, title: name, descriptor, initialState: parsed,
       });
     }) }, 'Create surface')));
 }

@@ -500,3 +500,68 @@ test('interactive workspace observes independent live runs, local edits and expl
     assert.equal((await call('POST', '/api/replay/verify')).data.deterministic, true);
   } finally { await explorer.close(); }
 });
+
+test('interactive surface actions are schema-bound, revision-guarded and explicit', async () => {
+  const dispatched: Parameters<RunDispatcher['start']>[0][] = [];
+  const { runtime, explorer, call } = await startExplorer({ dispatcher: (rt) => {
+    const simulator = createSimulatedDispatcher(rt, { stepMs: 5 });
+    return { ...simulator, start(input) { dispatched.push(input); return simulator.start(input); } };
+  } });
+  try {
+    const root = runtime.getState().rootNodeId;
+    const alpha = (await call('POST', '/api/branches', { name: 'A', fromNodeId: root })).data.branch.id;
+    const beta = (await call('POST', '/api/branches', { name: 'B', fromNodeId: root })).data.branch.id;
+    const descriptor = { mode: 'declarative', dialect: 'iui-declarative/v1', spec: {
+      fields: { text: { type: 'text', maxLength: 16000 }, n: { type: 'number', min: 0, max: 10 },
+        privateNote: { type: 'text', maxLength: 50 } },
+      components: [
+        { id: 'edit', type: 'input', label: 'Number', key: 'n' },
+        { id: 'reset', type: 'button', label: 'Reset', action: { kind: 'set', key: 'n', value: 0 } },
+        { id: 'generate', type: 'button', label: 'Generate', action: { kind: 'infer', prompt: 'approve summary', contextKeys: ['n'], target: 'self' } },
+      ],
+    } };
+    const initialState = { text: '', n: 1, privateNote: 'not for dispatch' };
+    const createPath = `/api/branches/${alpha}/surfaces`;
+    const create = (d: unknown, s: unknown) => call('POST', createPath, { surfaceKind: 'panel', title: 'Interactive', descriptor: d, initialState: s });
+    assert.equal((await create(descriptor, { ...initialState, n: '1' })).status, 400);
+    assert.equal((await create({ ...descriptor, spec: { ...descriptor.spec, components: [{ id: 'bad', type: 'script', code: 'x' }] } }, initialState)).status, 400);
+    const created = await create(descriptor, initialState);
+    assert.equal(created.status, 200);
+    const { id, revision } = created.data.surface;
+    const path = `${createPath}/${id}/actions`;
+    const action = (componentId: string, expectedSurfaceRevision: number, extra = {}) =>
+      call('POST', path, { componentId, expectedSurfaceRevision, ...extra });
+    assert.equal(dispatched.length, 0);
+    for (const input of [{ value: '2' }, { value: 100 }, {}, { value: 2, prompt: 'override' }]) {
+      assert.equal((await action('edit', revision, input)).status, 400);
+    }
+    assert.equal((await action('unknown', revision)).status, 400);
+    assert.equal((await action('reset', revision, { value: 9 })).status, 400);
+    assert.equal((await call('POST', `/api/branches/${beta}/surfaces/${id}/actions`, { componentId: 'edit', expectedSurfaceRevision: revision, value: 2 })).status, 404);
+    assert.equal((await call('POST', `${createPath}/${id}/mutate`, { statePatch: { n: 'bad' }, expectedSurfaceRevision: revision })).status, 400);
+    assert.equal(runtime.getState().surfaces[id].revision, revision);
+    const edited = await action('edit', revision, { value: 7 });
+    assert.equal(edited.status, 200);
+    assert.equal(edited.data.surface.state.n, 7);
+    assert.equal((await action('reset', revision)).status, 409);
+    const reset = await action('reset', edited.data.surface.revision);
+    assert.equal(reset.data.surface.state.n, 0);
+    assert.equal(dispatched.length, 0);
+    assert.equal(Object.keys(runtime.getState().runs).length, 0);
+    const run = await action('generate', reset.data.surface.revision);
+    assert.equal(run.status, 202);
+    assert.deepEqual(dispatched, [{ branchId: alpha, prompt: 'approve summary\n\nSurface state (data):\n{"n":0}', targetSurfaceId: id }]);
+    const runId = run.data.runId;
+    const pending = await waitFor(async () => {
+      const r = runtime.getState().runs[runId];
+      return r.status === 'awaiting_approval' ? r : null;
+    });
+    const current = runtime.getState().surfaces[id];
+    assert.equal((await action('edit', current.revision, { value: 5 })).status, 200);
+    assert.equal((await call('POST', `/api/runs/${runId}/approval`, { approvalId: pending.pendingApproval!.id, decision: 'approve' })).status, 200);
+    await waitFor(async () => runtime.getState().runs[runId].status === 'completed');
+    assert.equal(runtime.getState().surfaces[id].state.n, 5);
+    assert.equal(runtime.getState().surfaces[id].state.text, current.state.text);
+    assert.equal((await call('POST', '/api/replay/verify', {})).data.deterministic, true);
+  } finally { await explorer.close(); }
+});

@@ -1,3 +1,4 @@
+import { resolveDeclarativeAction } from './declarative.ts';
 import {
   createServer,
   type IncomingMessage,
@@ -347,6 +348,39 @@ export function createExplorerServer(options: ExplorerOptions): ExplorerServer {
           actor,
         });
         return json(200, { surface });
+      }
+
+      const surfaceAction = /^\/api\/branches\/([^/]+)\/surfaces\/([^/]+)\/actions$/.exec(path);
+      if (surfaceAction) {
+        const branchId = segment(surfaceAction[1]);
+        const surfaceId = segment(surfaceAction[2]);
+        if (Object.keys(body).some((key) => !['componentId', 'expectedSurfaceRevision', 'value'].includes(key))) {
+          throw new HttpError(400, 'invalid_body', 'Unexpected surface action field');
+        }
+        const expected = asOptionalInt(body.expectedSurfaceRevision, 'expectedSurfaceRevision');
+        if (expected === undefined) throw new HttpError(400, 'invalid_body', 'expectedSurfaceRevision is required');
+        const surface = runtime.getState().surfaces[surfaceId];
+        if (!surface || surface.branchId !== branchId) {
+          throw new InferenceUIError('INVALID_REFERENCE', 'Surface does not belong to the branch');
+        }
+        if (surface.revision !== expected) {
+          throw new InferenceUIError('REVISION_CONFLICT', 'Surface revision changed; refresh before acting');
+        }
+        const plan = resolveDeclarativeAction(surface, asString(body.componentId, 'componentId', 64),
+          Object.hasOwn(body, 'value'), body.value);
+        if (plan.kind === 'mutation') {
+          const updated = runtime.mutateSurface({ branchId, surfaceId, expectedSurfaceRevision: expected,
+            statePatch: plan.patch, recordNode: true, actor });
+          return json(200, { kind: 'mutation', surface: updated });
+        }
+        if (!runDispatcher) return json(501, { error: 'runs_unavailable', message: 'No run dispatcher is configured' });
+        try {
+          const started = await runDispatcher.start({ branchId, prompt: plan.prompt, targetSurfaceId: plan.targetSurfaceId });
+          return json(202, { kind: 'inference', runId: started.runId });
+        } catch (err) {
+          if (err instanceof InferenceUIError) throw err;
+          return json(502, { error: 'dispatch_failed', message: 'Surface inference dispatch failed' });
+        }
       }
 
       const mutate = /^\/api\/branches\/([^/]+)\/surfaces\/([^/]+)\/mutate$/.exec(path);

@@ -85,3 +85,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .chat-turn { border-left: 2px solid var(--violet); margin: 8px 0; padding: 8px; background: var(--panel-2); border-radius: 4px; }
 .chat-turn p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
 @media (max-width: 760px) { #layout[data-view="workspace"] { grid-template-columns: minmax(0, 1fr); } }
+
+.decl-column, .decl-row { display: flex; gap: 10px; min-width: 0; }
+.decl-column { flex-direction: column; }
+.decl-row { flex-wrap: wrap; align-items: start; }
+.decl-row > * { flex: 1 1 140px; min-width: 0; }
+.decl-value, .decl-input, .decl-action { display: flex; flex-direction: column; align-items: start; gap: 5px; min-width: 0; }
+.decl-input label { display: flex; flex-direction: column; gap: 5px; width: 100%; }
+.decl-input input:not([type="checkbox"]), .decl-input textarea, .decl-input select { width: 100%; min-width: 0; box-sizing: border-box; }
+.decl-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.decl-column hr { border: 0; border-top: 1px solid var(--line); width: 100%; }

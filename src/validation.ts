@@ -1,3 +1,4 @@
+import { IUI_DECLARATIVE_DIALECT, validateDeclarativeSpec } from './declarative.ts';
 import {
   InferenceUIError,
   type Actor,
@@ -219,7 +220,8 @@ export function validateSurfaceDescriptor(
   if (mode === 'declarative') {
     assertAllowedFields(obj, ['mode', 'dialect', 'spec'], [], label);
     assertNonEmptyString(obj.dialect, `${label}.dialect`);
-    validateJsonSafe(assertPlainObject(obj.spec, `${label}.spec`), `${label}.spec`);
+    if (obj.dialect === IUI_DECLARATIVE_DIALECT) validateDeclarativeSpec(obj.spec);
+    else validateJsonSafe(assertPlainObject(obj.spec, `${label}.spec`), `${label}.spec`);
     return obj as unknown as SurfaceDescriptor;
   }
   if (mode === 'code-based') {

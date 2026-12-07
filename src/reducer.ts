@@ -1,3 +1,4 @@
+import { validateDeclarativeState } from './declarative.ts';
 import {
   InferenceUIError,
   type ArtifactReference,
@@ -599,6 +600,7 @@ export function applyEvent(
       assertNonEmptyString(event.title, 'title');
       const descriptor = validateSurfaceDescriptor(event.descriptor);
       const initialState = assertPlainObject(event.initialState, 'initialState');
+      validateDeclarativeState(descriptor, initialState);
 
       const surface: SurfaceReference = {
         schemaVersion: 'surface-ref/v1',
@@ -744,6 +746,7 @@ export function applyEvent(
           ...structuredClone(patch),
         };
       }
+      validateDeclarativeState(surface.descriptor, surface.state);
       if (event.status !== undefined) {
         surface.status = validateSurfaceStatus(event.status);
       }

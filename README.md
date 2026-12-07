@@ -1,6 +1,6 @@
 # Inference UI (`inference-ui`)
 
-**Provider-neutral, renderer-agnostic non-linear agentic interaction core (IUI-1 through IUI-4).**
+**Provider-neutral, renderer-agnostic non-linear agentic interaction core (IUI-1 through IUI-5B).**
 
 Inference UI is the third brick of the ecosystem alongside **Inference Registry** (capability discovery & compatibility matching) and **Inference Connect** (execution ports & lifecycle control).
 
@@ -43,6 +43,13 @@ its own inference composer, independent live runs/artifacts and branch-local
 chat turns. The **Graph inspector** button restores the previous single-branch
 Explorer with the DAG, historical forks, explicit convergence and replay.
 
+The architecture branch now includes an interactive `iui-declarative/v1`
+surface (IUI-5A/5B). Apply typed local changes to its constraints, then use
+**Generate summary** or **Approval demo** to explicitly dispatch inference
+with saved contextual fields. **Clear summary** is local-only. The dialect
+is IUI-native, not full A2UI compatibility. Model-generated descriptors
+and durable workspace layout remain future work.
+
 Try the following in simulated mode:
 
 1. On architecture, enter `approve` and target **Analysis summary**.
@@ -78,6 +85,8 @@ npm run typecheck
 - [Qualification Report (IUI-3 Projection & Explorer)](docs/QUALIFICATION-IUI-3.md)
 - [Qualification Report (IUI-3B Explorer Hardening)](docs/QUALIFICATION-IUI-3B.md)
 - [Qualification Report (IUI-4 Interactive Workspace)](docs/QUALIFICATION-IUI-4.md)
+- [Qualification Report (IUI-5A/5B)](docs/QUALIFICATION-IUI-5AB.md)
+- [ADR-010: Declarative surfaces and actions](docs/adr/ADR-010-declarative-surfaces.md)
 - [ADR-009: Multi-branch workspace projection](docs/adr/ADR-009-interactive-workspace.md)
 
 ## License
