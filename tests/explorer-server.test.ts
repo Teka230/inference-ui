@@ -1,0 +1,381 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  InferenceUIError,
+  InteractionRuntime,
+  createExplorerServer,
+  type ExplorerAsset,
+  type RunDispatcher,
+} from '../src/index.ts';
+import { createSimulatedDispatcher } from '../examples/support/simulated-dispatcher.ts';
+
+const read = (name: string) =>
+  readFileSync(new URL(`../explorer/${name}`, import.meta.url), 'utf8');
+
+const assets: Record<string, ExplorerAsset> = {
+  '/': { body: read('index.html'), contentType: 'text/html; charset=utf-8' },
+  '/app.js': { body: read('app.js'), contentType: 'text/javascript; charset=utf-8' },
+  '/style.css': { body: read('style.css'), contentType: 'text/css; charset=utf-8' },
+};
+
+const user = { kind: 'user' as const, id: 'tester' };
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitFor<T>(probe: () => Promise<T | null | undefined | false>, ms = 4000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await probe();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await sleep(15);
+  }
+}
+
+async function startExplorer(options: { dispatcher?: (rt: InteractionRuntime) => RunDispatcher } = {}) {
+  const runtime = InteractionRuntime.create({
+    title: 'Explorer gateway fixture',
+    goal: 'Exercise the gateway over HTTP',
+    actor: user,
+  });
+  const explorer = createExplorerServer({
+    runtime,
+    assets,
+    ...(options.dispatcher ? { runDispatcher: options.dispatcher(runtime) } : {}),
+    mode: 'test',
+  });
+  const port = await explorer.listen(0);
+  const base = `http://127.0.0.1:${port}`;
+  const call = async (
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) => {
+    const init: RequestInit = { method, headers: { ...headers } };
+    if (method === 'POST') {
+      Object.assign(init.headers as Record<string, string>, {
+        origin: base,
+        'x-iui-explorer': '1',
+        'content-type': 'application/json',
+        ...headers,
+      });
+      init.body = JSON.stringify(body ?? {});
+    }
+    const res = await fetch(base + path, init);
+    const text = await res.text();
+    let data: any = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+    return { status: res.status, data, headers: res.headers };
+  };
+  return { runtime, explorer, base, call };
+}
+
+test('gateway enforces loopback same-origin policy, CSP, body limits and content type', async () => {
+  const { explorer, base, call } = await startExplorer();
+  try {
+    const page = await call('GET', '/');
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+    assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+
+    assert.equal((await call('GET', '/api/projection', undefined, { origin: 'https://evil.example' })).status, 403);
+    assert.equal((await call('GET', '/api/projection', undefined, { 'sec-fetch-site': 'cross-site' })).status, 403);
+
+    const raw = (extra: Record<string, string>, body = '{}') =>
+      fetch(`${base}/api/branches`, { method: 'POST', headers: extra, body });
+    assert.equal((await raw({ 'content-type': 'application/json' })).status, 403);
+    assert.equal(
+      (await raw({ origin: 'https://evil.example', 'x-iui-explorer': '1', 'content-type': 'application/json' })).status,
+      403,
+    );
+    assert.equal((await raw({ origin: base, 'x-iui-explorer': '1', 'content-type': 'text/plain' })).status, 415);
+    assert.equal(
+      (await raw({ origin: base, 'x-iui-explorer': '1', 'content-type': 'application/json' }, '{not json')).status,
+      400,
+    );
+    const big = JSON.stringify({ name: 'x'.repeat(70000) });
+    assert.equal(
+      (await raw({ origin: base, 'x-iui-explorer': '1', 'content-type': 'application/json' }, big)).status,
+      413,
+    );
+
+    assert.equal((await call('GET', '/api/unknown')).status, 404);
+    assert.equal((await call('POST', '/api/branches/none/runs', { prompt: 'x' })).status, 501);
+  } finally {
+    await explorer.close();
+  }
+});
+
+test('gateway command cycle: fork, local surface edit without inference, OCC, convergence, provenance, replay', async () => {
+  const { runtime, explorer, call } = await startExplorer();
+  try {
+    const projection0 = (await call('GET', '/api/projection')).data;
+    const rootId = projection0.nodes[0].id;
+
+    const forkA = await call('POST', '/api/branches', { name: 'alpha', fromNodeId: rootId });
+    const forkB = await call('POST', '/api/branches', { name: 'beta', fromNodeId: rootId });
+    assert.equal(forkA.status, 200);
+    const alpha = forkA.data.branch.id;
+    const beta = forkB.data.branch.id;
+
+    const created = await call('POST', `/api/branches/${alpha}/surfaces`, {
+      surfaceKind: 'panel',
+      title: 'Controls',
+      descriptor: { mode: 'component-based', componentId: 'Controls', props: {} },
+      initialState: { threshold: 1 },
+    });
+    assert.equal(created.status, 200);
+    const surface = created.data.surface;
+
+    // INV-05: a local surface mutation updates the surface and creates no run.
+    const edited = await call('POST', `/api/branches/${alpha}/surfaces/${surface.id}/mutate`, {
+      statePatch: { threshold: 2 },
+      expectedSurfaceRevision: surface.revision,
+      recordNode: true,
+    });
+    assert.equal(edited.status, 200);
+    assert.equal(edited.data.surface.revision, surface.revision + 1);
+    assert.equal(Object.keys(runtime.getState().runs).length, 0);
+
+    // INV-08: a stale revision is rejected without losing state.
+    const stale = await call('POST', `/api/branches/${alpha}/surfaces/${surface.id}/mutate`, {
+      statePatch: { threshold: 99 },
+      expectedSurfaceRevision: surface.revision,
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.data.error, 'REVISION_CONFLICT');
+    assert.equal(runtime.getState().surfaces[surface.id].state.threshold, 2);
+
+    // The gateway cannot be used to fabricate lifecycle nodes.
+    const forged = await call('POST', `/api/branches/${alpha}/interactions`, {
+      payload: { kind: 'inference_dispatch', intent: 'forged', dispatchedRunIds: [] },
+    });
+    assert.equal(forged.status, 400);
+    assert.equal(forged.data.error, 'interaction_kind_not_allowed');
+
+    const chat = await call('POST', `/api/branches/${beta}/interactions`, {
+      payload: { kind: 'chat_turn', role: 'user', content: 'Beta only' },
+    });
+    assert.equal(chat.status, 200);
+
+    // Isolation is visible through the workspace projection (INV-01).
+    const wsBeta = (await call('GET', `/api/branches/${beta}/workspace`)).data;
+    assert.deepEqual(wsBeta.isolation.excludedSiblingBranchIds, [alpha]);
+    assert.equal(wsBeta.surfaces.length, 0);
+
+    // INV-02: explicit, non-destructive convergence derived from node IDs.
+    const alphaHead = runtime.getState().branches[alpha].headNodeId;
+    const betaHead = runtime.getState().branches[beta].headNodeId;
+    const converged = await call('POST', '/api/converge', {
+      name: 'merged',
+      sourceNodeIds: [alphaHead, betaHead],
+    });
+    assert.equal(converged.status, 200);
+    assert.equal(runtime.getState().branches[alpha].headNodeId, alphaHead);
+    assert.equal(runtime.getState().branches[beta].headNodeId, betaHead);
+    const tooFew = await call('POST', '/api/converge', { name: 'x', sourceNodeIds: [alphaHead] });
+    assert.equal(tooFew.status, 400);
+    const unknownNode = await call('POST', '/api/converge', { name: 'x', sourceNodeIds: ['nope', alphaHead] });
+    assert.equal(unknownNode.status, 404);
+
+    // INV-07: provenance exposes convergence sources.
+    const trace = await call(
+      'GET',
+      `/api/provenance?kind=node&id=${encodeURIComponent(converged.data.convergenceNode.id)}`,
+    );
+    assert.equal(trace.status, 200);
+    assert.deepEqual(trace.data.convergenceSources.branchIds, [alpha, beta].sort());
+
+    assert.equal((await call('GET', '/api/branches/missing/workspace')).status, 404);
+    assert.equal((await call('GET', '/api/provenance?kind=bogus&id=x')).status, 400);
+
+    // INV-09: replay is deterministic and side-effect free.
+    const replay = await call('POST', '/api/replay/verify', {});
+    assert.equal(replay.data.deterministic, true);
+    assert.equal(replay.data.revision, runtime.getState().revision);
+  } finally {
+    await explorer.close();
+  }
+});
+
+test('gateway streams live interaction events over SSE without polling', async () => {
+  const { explorer, base, call } = await startExplorer();
+  const controller = new AbortController();
+  try {
+    const res = await fetch(`${base}/api/events`, { signal: controller.signal });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let received = '';
+    const readUntil = async (needle: string) => {
+      const deadline = Date.now() + 3000;
+      while (!received.includes(needle)) {
+        if (Date.now() > deadline) throw new Error(`SSE did not deliver "${needle}"`);
+        const { value, done } = await reader.read();
+        if (done) break;
+        received += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil('event: hello');
+
+    const rootId = (await call('GET', '/api/projection')).data.nodes[0].id;
+    await call('POST', '/api/branches', { name: 'live', fromNodeId: rootId });
+    await readUntil('event: interaction');
+    assert.match(received, /"kind":"branch_created"/);
+  } finally {
+    controller.abort();
+    await explorer.close();
+  }
+});
+
+test('INV-06 through the gateway: editing a surface mid-run makes the late run update fail without corrupting it', async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let outcome: string | null = null;
+
+  const { runtime, explorer, call } = await startExplorer({
+    dispatcher: (rt) => ({
+      async start({ branchId, targetSurfaceId }) {
+        const runId = 'gated-run';
+        rt.registerInferenceRun({
+          branchId,
+          runId,
+          executionId: 'gated-exec',
+          targetSurfaceId,
+          actor: { kind: 'runtime', id: 'gated' },
+        });
+        void (async () => {
+          rt.applyRunEvent({ runId, executionSeq: 1, status: 'authorizing', actor: { kind: 'runtime', id: 'gated' } });
+          rt.applyRunEvent({ runId, executionSeq: 2, status: 'running', actor: { kind: 'runtime', id: 'gated' } });
+          await gate;
+          try {
+            rt.mutateSurface({
+              branchId,
+              surfaceId: targetSurfaceId!,
+              sourceRunId: runId,
+              statePatch: { text: 'LATE-OVERWRITE' },
+              actor: { kind: 'runtime', id: 'gated' },
+            });
+            outcome = 'applied';
+          } catch (err) {
+            outcome = err instanceof InferenceUIError ? err.code : 'unexpected';
+          }
+        })();
+        return { runId };
+      },
+    }),
+  });
+  try {
+    const rootId = (await call('GET', '/api/projection')).data.nodes[0].id;
+    const branchId = (await call('POST', '/api/branches', { name: 'run-branch', fromNodeId: rootId })).data.branch.id;
+    const surface = (
+      await call('POST', `/api/branches/${branchId}/surfaces`, {
+        surfaceKind: 'out',
+        title: 'Output',
+        descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [] } },
+        initialState: { text: 'original' },
+      })
+    ).data.surface;
+
+    const started = await call('POST', `/api/branches/${branchId}/runs`, {
+      prompt: 'go',
+      targetSurfaceId: surface.id,
+    });
+    assert.equal(started.status, 202);
+
+    const edit = await call('POST', `/api/branches/${branchId}/surfaces/${surface.id}/mutate`, {
+      statePatch: { text: 'user edit' },
+      expectedSurfaceRevision: surface.revision,
+    });
+    assert.equal(edit.status, 200);
+
+    release();
+    await waitFor(async () => outcome);
+    assert.equal(outcome, 'STALE_SURFACE_UPDATE');
+    assert.equal(runtime.getState().surfaces[surface.id].state.text, 'user edit');
+  } finally {
+    release();
+    await explorer.close();
+  }
+});
+
+test('simulated dispatcher drives a full run through the gateway: approval gate, artifact, surface streaming', async () => {
+  const { runtime, explorer, call } = await startExplorer({
+    dispatcher: (rt) => createSimulatedDispatcher(rt, { stepMs: 3, answer: 'alpha beta gamma delta' }),
+  });
+  try {
+    const rootId = (await call('GET', '/api/projection')).data.nodes[0].id;
+    const branchId = (await call('POST', '/api/branches', { name: 'sim', fromNodeId: rootId })).data.branch.id;
+    const surface = (
+      await call('POST', `/api/branches/${branchId}/surfaces`, {
+        surfaceKind: 'out',
+        title: 'Streamed output',
+        descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [] } },
+        initialState: { text: '' },
+      })
+    ).data.surface;
+
+    const caps = (await call('GET', '/api/capabilities')).data;
+    assert.deepEqual({ runs: caps.runs, approvals: caps.approvals }, { runs: true, approvals: true });
+
+    const started = await call('POST', `/api/branches/${branchId}/runs`, {
+      prompt: 'please approve before publishing',
+      targetSurfaceId: surface.id,
+    });
+    assert.equal(started.status, 202);
+    const runId = started.data.runId as string;
+
+    const waiting = await waitFor(async () => {
+      const ws = (await call('GET', `/api/branches/${branchId}/workspace`)).data;
+      return ws.runs.find((r: any) => r.id === runId && r.status === 'awaiting_approval');
+    });
+    // The run stays paused until the decision is actually applied by the connector side.
+    assert.equal(waiting.pendingApproval.id, `apr-${runId}`);
+
+    const wrong = await call('POST', `/api/runs/${runId}/approval`, { approvalId: 'wrong', decision: 'approve' });
+    assert.equal(wrong.status, 409);
+    const bad = await call('POST', `/api/runs/${runId}/approval`, { approvalId: waiting.pendingApproval.id, decision: 'maybe' });
+    assert.equal(bad.status, 400);
+    const missing = await call('POST', '/api/runs/not-a-run/approval', { approvalId: 'x', decision: 'approve' });
+    assert.equal(missing.status, 404);
+
+    const ok = await call('POST', `/api/runs/${runId}/approval`, {
+      approvalId: waiting.pendingApproval.id,
+      decision: 'approve',
+    });
+    assert.equal(ok.status, 200);
+
+    const finished = await waitFor(async () => {
+      const ws = (await call('GET', `/api/branches/${branchId}/workspace`)).data;
+      return ws.runs.find((r: any) => r.id === runId && r.status === 'completed') ? ws : null;
+    });
+    assert.equal(finished.artifacts.length, 1);
+    assert.match(finished.artifacts[0].sha256, /^[a-f0-9]{64}$/);
+    assert.equal(runtime.getState().surfaces[surface.id].state.text, 'alpha beta gamma delta');
+    assert.equal(runtime.getState().runs[runId].outputText, 'alpha beta gamma delta');
+  } finally {
+    await explorer.close();
+  }
+});
+
+test('Explorer client is static, same-origin and free of unsafe DOM/JS sinks', () => {
+  const html = assets['/'].body;
+  const js = assets['/app.js'].body.replace('http://www.w3.org/2000/svg', 'SVG_NAMESPACE');
+  for (const sink of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function', 'localStorage', 'sessionStorage']) {
+    assert.ok(!js.includes(sink), `app.js must not use ${sink}`);
+  }
+  assert.ok(!/https?:\/\//.test(js), 'app.js must not reference external URLs');
+  assert.ok(!/https?:\/\//.test(assets['/style.css'].body), 'style.css must not reference external URLs');
+  assert.ok(!/https?:\/\//.test(html), 'index.html must not reference external URLs');
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), 'index.html must not contain inline scripts');
+  assert.ok(!/\son[a-z]+\s*=/i.test(html), 'index.html must not contain inline event handlers');
+});

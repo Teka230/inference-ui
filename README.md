@@ -23,6 +23,8 @@ npm test
 npm run example
 npm run example:iui2
 npm run example:live-ollama
+npm run explorer
+npm run explorer:ollama
 ```
 
 Strict TypeScript check (requires `tsc` + `@types/node` available in the environment):
@@ -41,6 +43,7 @@ npm run typecheck
 - [Qualification Report (IUI-1)](docs/QUALIFICATION-IUI-1.md)
 - [Qualification Report (IUI-2)](docs/QUALIFICATION-IUI-2.md)
 - [Qualification Report (IUI-2B 3-Brick E2E + Live Ollama)](docs/QUALIFICATION-IUI-2B-E2E.md)
+- [Qualification Report (IUI-3 Projection & Explorer)](docs/QUALIFICATION-IUI-3.md)
 
 ## License
 

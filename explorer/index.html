@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inference UI Explorer</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header id="topbar">
+    <h1>Inference UI Explorer</h1>
+    <span id="graph-title" class="muted"></span>
+    <span class="spacer"></span>
+    <span id="mode-badge" class="badge"></span>
+    <span id="revision" class="badge">rev –</span>
+    <span id="sse-status" class="badge bad">events offline</span>
+  </header>
+  <div id="error-banner" role="alert" hidden></div>
+  <main id="layout">
+    <section id="dag-panel" aria-label="Interaction graph">
+      <h2>Exploration graph</h2>
+      <div id="dag-scroll"><svg id="dag" role="img" aria-label="Interaction DAG"></svg></div>
+      <div id="node-actions"></div>
+    </section>
+    <section id="workspace" aria-label="Branch workspace"></section>
+    <aside id="inspector" aria-label="Provenance inspector"></aside>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

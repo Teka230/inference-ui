@@ -7,3 +7,5 @@ export * from './runtime.ts';
 export * from './registry-bridge.ts';
 export * from './connect-bridge.ts';
 export * from './sqlite-store.ts';
+export * from './projection.ts';
+export * from './explorer-server.ts';
