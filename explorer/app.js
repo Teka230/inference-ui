@@ -19,6 +19,9 @@ const state = {
   replay: null,
   pendingRender: false,
   loadingBranch: false,
+  view: 'explorer',
+  pinned: [],
+  panels: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -88,6 +91,11 @@ function showError(err) {
 
 async function act(fn) {
   workspaceFormActive = false;
+  for (const panel of workspacePanels.values()) {
+    for (const region of panel.regions) {
+      if (region.root.contains(document.activeElement)) region.formActive = false;
+    }
+  }
   try {
     showError(null);
     await fn();
@@ -118,6 +126,9 @@ function selectBranch(branchId, nodeId = null) {
   inspectGeneration += 1;
   state.inspect = null;
   state.nodeId = nodeId;
+  if (state.view === 'workspace' && !state.pinned.includes(branchId) && state.pinned.length < 4) {
+    state.pinned.push(branchId);
+  }
   if (state.branchId !== branchId) {
     state.branchId = branchId;
     state.workspace = null;
@@ -134,6 +145,27 @@ function selectBranch(branchId, nodeId = null) {
 async function refresh() {
   const generation = ++refreshGeneration;
   try {
+    if (state.view === 'workspace') {
+      const query = state.pinned.map((id) => `branch=${encodeURIComponent(id)}`).join('&');
+      const view = await api('GET', `/api/workspace${query ? '?' + query : ''}`);
+      if (generation !== refreshGeneration) return;
+      if (view.schemaVersion !== 'interactive-workspace/v1' ||
+          view.graphRevision !== view.projection.revision ||
+          view.panels.some((panel) => panel.workspace.graphRevision !== view.graphRevision) ||
+          (state.pinned.length && (view.panels.length !== state.pinned.length ||
+            view.panels.some((panel, i) => panel.workspace.lane.branchId !== state.pinned[i])))) {
+        throw new Error('Interactive workspace snapshot mismatch');
+      }
+      state.projection = view.projection;
+      state.panels = view.panels;
+      state.pinned = view.panels.map((panel) => panel.workspace.lane.branchId);
+      if (!state.projection.lanes.some((lane) => lane.branchId === state.branchId)) {
+        state.branchId = state.pinned[0] ?? null;
+      }
+      state.loadingBranch = false;
+      renderAll();
+      return;
+    }
     const projection = await api('GET', '/api/projection');
     if (generation !== refreshGeneration) return;
     const branchId = projection.lanes.some((l) => l.branchId === state.branchId)
@@ -170,7 +202,9 @@ function renderAll() {
   renderTopbar();
   renderDag();
   if (!isEditing($('node-actions'))) renderNodeActions();
-  if (isEditing() || workspaceFormActive || workspacePointerDown) {
+  if (state.view === 'workspace') {
+    renderInteractiveWorkspace();
+  } else if (isEditing() || workspaceFormActive || workspacePointerDown) {
     state.pendingRender = true;
   } else {
     renderWorkspace();
@@ -468,20 +502,30 @@ function renderSurfaces(root, ws) {
 }
 
 function renderRuns(root, ws) {
+  renderRunComposer(root, ws);
+  renderRunResults(root, ws);
+}
+
+function renderRunComposer(root, ws) {
   if (state.caps.runs) {
     const prompt = el('input', { placeholder: 'Prompt (include "approve" in simulated mode to trigger an approval)', 'aria-label': 'Run prompt', class: 'grow' });
     const target = el('select', { 'aria-label': 'Target surface' }, el('option', { value: '' }, 'No target surface'),
       ws.surfaces.filter((s) => s.mode === 'declarative').map((s) => el('option', { value: s.id }, `${s.title} (${s.id})`)));
     root.append(el('div', { class: 'card' }, el('h3', {}, 'Start inference run'),
       el('div', { class: 'row' }, prompt, target, el('button', { class: 'primary', onclick: () => act(async () => {
+        if (prompt.value.trim() === '') throw new Error('Enter a prompt');
         await api('POST', `/api/branches/${encodeURIComponent(ws.lane.branchId)}/runs`, {
           prompt: prompt.value, targetSurfaceId: target.value || null,
         });
+        prompt.value = '';
       }) }, 'Run')),
-      el('div', { class: 'muted' }, 'In Surfaces, edit the target state while it streams (or during simulated approval). Later run updates cannot overwrite a successful local edit (INV-06).')));
+      el('div', { class: 'muted' }, 'Edit the target in Surfaces while it streams (or during simulated approval). A successful local edit cannot be overwritten by late updates.')));
   } else {
     root.append(el('div', { class: 'notice' }, 'No run dispatcher configured: runs are read-only in this session.'));
   }
+}
+
+function renderRunResults(root, ws) {
   for (const run of ws.runs) {
     const card = el('div', { class: 'card' },
       el('div', { class: 'row' }, el('h3', {}, short(run.id, 28)),
@@ -531,6 +575,208 @@ function renderInteractions(root, ws) {
       el('button', { onclick: () => inspect('node', entry.nodeId) }, 'Provenance')));
   }
   root.append(el('h3', {}, 'Branch timeline'), list);
+}
+
+/* ---------- interactive workspace (IUI-4) ---------- */
+
+const workspacePanels = new Map();
+let toolbarSignature = '';
+let panelOrderSignature = '';
+
+function switchView(view) {
+  if (view !== 'workspace' && view !== 'explorer') return;
+  selectionGeneration += 1;
+  inspectGeneration += 1;
+  state.inspect = null;
+  state.view = view;
+  if (view === 'explorer') {
+    state.workspace = null;
+    state.loadingBranch = true;
+    workspaceFormActive = false;
+    workspacePointerDown = false;
+    renderWorkspace();
+  }
+  $('multi-workspace').hidden = view !== 'workspace';
+  $('workspace').hidden = view !== 'explorer';
+  $('layout').setAttribute('data-view', view);
+  $('view-workspace').setAttribute('aria-pressed', String(view === 'workspace'));
+  $('view-explorer').setAttribute('aria-pressed', String(view === 'explorer'));
+  return refresh();
+}
+
+function pinBranch(branchId) {
+  if (state.pinned.includes(branchId) || state.pinned.length >= 4) return;
+  selectionGeneration += 1;
+  state.pinned.push(branchId);
+  toolbarSignature = '';
+  renderInteractiveWorkspace();
+  return refresh();
+}
+
+function unpinBranch(branchId) {
+  if (state.pinned.length <= 1) return;
+  selectionGeneration += 1;
+  state.pinned = state.pinned.filter((id) => id !== branchId);
+  state.panels = state.panels.filter((panel) => panel.workspace.lane.branchId !== branchId);
+  toolbarSignature = '';
+  renderInteractiveWorkspace();
+  return refresh();
+}
+
+function makeRegion(title) {
+  const root = el('section', { class: 'panel-region', 'aria-label': title });
+  const region = { root, formActive: false, pointerDown: false, signature: null, pending: null };
+  root.addEventListener('focusin', () => {
+    if (isEditing(root)) region.formActive = true;
+  });
+  root.addEventListener('focusout', (event) => {
+    if (!root.contains(event.relatedTarget)) region.formActive = false;
+    setTimeout(() => flushRegion(region), 0);
+  });
+  root.addEventListener('pointerdown', () => { region.pointerDown = true; });
+  return region;
+}
+
+function flushRegion(region) {
+  if (!region.pending || region.formActive || region.pointerDown || isEditing(region.root)) return;
+  const { signature, draw } = region.pending;
+  region.pending = null;
+  if (signature === region.signature) return;
+  region.root.replaceChildren();
+  draw(region.root);
+  region.signature = signature;
+}
+
+function updateRegion(region, key, draw) {
+  const signature = JSON.stringify(key);
+  region.pending = { signature, draw };
+  flushRegion(region);
+}
+
+function createPanel(branchId) {
+  const root = el('article', { class: 'branch-panel', 'data-branch-id': branchId });
+  const header = el('header', { class: 'branch-header' });
+  const surfaces = makeRegion('Surfaces');
+  const composer = makeRegion('Inference composer');
+  const runs = makeRegion('Live runs and artifacts');
+  const chat = makeRegion('Contextual chat');
+  const history = makeRegion('Branch chat history');
+  const details = el('details', { class: 'branch-context' }, el('summary', {}, 'Context scope'));
+  // Keep form regions separate from monitoring so typing does not freeze another
+  // section of this branch, let alone another pinned branch.
+  root.append(header, details, composer.root, runs.root, surfaces.root, chat.root, history.root);
+  return { root, header, details, surfaces, composer, runs, chat, history,
+    regions: [surfaces, composer, runs, chat, history], headerSignature: null };
+}
+
+function renderInteractiveWorkspace() {
+  const p = state.projection;
+  if (!p) return;
+  const toolbar = $('workspace-toolbar');
+  const signature = JSON.stringify([state.pinned, p.lanes.map((l) => [l.branchId, l.name])]);
+  if (toolbarSignature !== signature) {
+    toolbarSignature = signature;
+    const options = p.lanes.filter((l) => !state.pinned.includes(l.branchId));
+    const picker = el('select', { 'aria-label': 'Branch to pin', disabled: !options.length || state.pinned.length >= 4 },
+      el('option', { value: '' }, 'Choose a branch'),
+      options.map((lane) => el('option', { value: lane.branchId }, lane.name)));
+    const name = el('input', { placeholder: 'Convergence name', 'aria-label': 'Workspace convergence name' });
+    toolbar.replaceChildren(
+      el('div', { class: 'row' },
+        el('span', { class: 'badge violet' }, `${state.pinned.length}/4 branches pinned`),
+        picker, el('button', { disabled: !options.length || state.pinned.length >= 4,
+          onclick: () => { if (picker.value) void pinBranch(picker.value); } }, 'Pin branch')),
+      el('div', { class: 'row' }, name,
+        el('button', { class: 'primary', disabled: state.pinned.length < 2,
+          onclick: () => act(async () => {
+            // Convergence is a user command against precisely the displayed heads.
+            const selected = state.panels.filter((panel) => state.pinned.includes(panel.workspace.lane.branchId));
+            if (selected.length !== state.pinned.length || selected.length < 2) throw new Error('Wait for all pinned branches to load');
+            const selection = selectionGeneration;
+            const result = await api('POST', '/api/converge', {
+              name: name.value.trim() || 'workspace-convergence',
+              sourceNodeIds: selected.map((panel) => panel.workspace.lane.headNodeId),
+              strategy: 'comparison',
+            });
+            name.value = '';
+            // Never silently remove a source pin or undo a newer selection.
+            if (selection === selectionGeneration && state.view === 'workspace') {
+              await selectBranch(result.targetBranch.id);
+            }
+          }) }, 'Converge pinned heads')),
+    );
+  }
+  const grid = $('workspace-grid');
+  for (const id of workspacePanels.keys()) {
+    if (!state.pinned.includes(id)) workspacePanels.delete(id);
+  }
+  for (const id of state.pinned) {
+    if (!workspacePanels.has(id)) workspacePanels.set(id, createPanel(id));
+  }
+  const order = JSON.stringify(state.pinned);
+  if (panelOrderSignature !== order) {
+    panelOrderSignature = order;
+    grid.replaceChildren(...state.pinned.map((id) => workspacePanels.get(id).root));
+  }
+  for (const id of state.pinned) {
+    const panel = workspacePanels.get(id);
+    const view = state.panels.find((item) => item.workspace.lane.branchId === id);
+    if (!view) {
+      panel.header.replaceChildren(el('div', { role: 'status', class: 'muted' }, 'Loading branch…'));
+      continue;
+    }
+    const ws = view.workspace;
+    const lane = ws.lane;
+    const headerKey = JSON.stringify([lane.name, lane.status, lane.revision, state.pinned.length, ws.isolation]);
+    if (panel.headerSignature !== headerKey) {
+      panel.headerSignature = headerKey;
+      panel.header.replaceChildren(
+        el('div', { class: 'row' }, el('h2', {}, lane.name),
+          el('span', { class: 'badge' }, lane.status), el('span', { class: 'badge' }, `rev ${lane.revision}`),
+          el('button', { disabled: state.pinned.length === 1, 'aria-label': `Unpin ${lane.name}`,
+            onclick: () => void unpinBranch(id) }, 'Unpin')),
+      );
+      if (lane.lastError) panel.header.append(el('div', { class: 'notice' }, lane.lastError.message));
+      panel.details.replaceChildren(el('summary', {}, 'Context scope'),
+        el('div', { class: 'muted' }, `${ws.isolation.ancestorCount} ancestors · session ${lane.nativeSessionMode}`),
+        el('div', {}, `Included: ${ws.isolation.includedBranchIds.join(', ')}`),
+        el('div', {}, `Excluded siblings: ${ws.isolation.excludedSiblingBranchIds.join(', ') || '–'}`));
+    }
+    updateRegion(panel.surfaces, ws.surfaces, (root) => {
+      root.append(el('h3', {}, `Surfaces · ${ws.surfaces.length}`)); renderSurfaces(root, ws);
+    });
+    updateRegion(panel.composer, [state.caps, ws.surfaces.map((s) => [s.id, s.title, s.mode])],
+      (root) => renderRunComposer(root, ws));
+    updateRegion(panel.runs, [state.caps, ws.runs, ws.artifacts], (root) => {
+      root.append(el('h3', {}, `Runs · ${ws.runs.length}`)); renderRunResults(root, ws);
+    });
+    updateRegion(panel.chat, id, (root) => {
+      const text = el('textarea', { placeholder: 'Add context for this branch…', 'aria-label': `Chat turn for ${lane.name}` });
+      const send = (kind) => act(async () => {
+        const content = text.value.trim();
+        if (!content) throw new Error('Enter context text');
+        await api('POST', `/api/branches/${encodeURIComponent(id)}/interactions`, {
+          payload: kind === 'chat_turn' ? { kind, role: 'user', content } : { kind, message: content },
+        });
+        text.value = '';
+      });
+      root.append(el('h3', {}, 'Contextual chat'),
+        el('div', { class: 'muted' }, 'Record a turn or note locally. Use the inference composer to ask this branch.'),
+        text, el('div', { class: 'row' },
+          el('button', { onclick: () => send('chat_turn') }, 'Record turn'),
+          el('button', { onclick: () => send('system_note') }, 'Add note')));
+    });
+    updateRegion(panel.history, view.turns, (root) => {
+      root.append(el('h3', {}, 'Branch-local turns'));
+      if (!view.turns.length) root.append(el('div', { class: 'muted' }, 'No recorded turns.'));
+      for (const turn of view.turns) {
+        root.append(el('div', { class: 'chat-turn' },
+          el('span', { class: 'badge' }, turn.role),
+          el('p', {}, turn.content),
+          el('button', { onclick: () => inspect('node', turn.nodeId) }, 'Provenance')));
+      }
+    });
+  }
 }
 
 /* ---------- inspector ---------- */
@@ -591,7 +837,7 @@ function scheduleRefresh() {
 function connectEvents() {
   const status = $('sse-status');
   const source = new EventSource('/api/events');
-  source.addEventListener('hello', () => { status.textContent = 'events live'; status.className = 'badge ok'; });
+  source.addEventListener('hello', () => { status.textContent = 'events live'; status.className = 'badge ok'; scheduleRefresh(); });
   source.addEventListener('interaction', scheduleRefresh);
   source.onerror = () => { status.textContent = 'events offline'; status.className = 'badge bad'; };
 }
@@ -602,6 +848,10 @@ for (const type of ['pointerup', 'pointercancel']) {
   document.addEventListener(type, () => {
     workspacePointerDown = false;
     setTimeout(flushWorkspace, 0);
+    for (const panel of workspacePanels.values()) for (const region of panel.regions) {
+      region.pointerDown = false;
+      setTimeout(() => flushRegion(region), 0);
+    }
   });
 }
 $('workspace').addEventListener('focusin', () => {
@@ -613,13 +863,16 @@ document.addEventListener('focusout', (event) => {
   setTimeout(flushWorkspace, 0);
 });
 
+$('view-workspace').addEventListener('click', () => void switchView('workspace'));
+$('view-explorer').addEventListener('click', () => void switchView('explorer'));
+
 async function boot() {
   try {
     state.caps = await api('GET', '/api/capabilities');
   } catch (err) {
     showError(err);
   }
-  await refresh();
+  await switchView('workspace');
   connectEvents();
 }
 

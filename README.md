@@ -1,6 +1,6 @@
 # Inference UI (`inference-ui`)
 
-**Provider-neutral, renderer-agnostic non-linear agentic interaction core (IUI-1 + IUI-2).**
+**Provider-neutral, renderer-agnostic non-linear agentic interaction core (IUI-1 through IUI-4).**
 
 Inference UI is the third brick of the ecosystem alongside **Inference Registry** (capability discovery & compatibility matching) and **Inference Connect** (execution ports & lifecycle control).
 
@@ -37,11 +37,27 @@ For `npm test`, the full TypeScript check, and live integration examples, clone
 qualified with Connect `28556af` and Registry `3012a91`. The simulated Explorer
 alone does not require these repositories.
 
-To exercise a local edit during an inference, select the architecture branch,
-start a run with prompt `approve` targeting **Analysis summary**, wait for the
-approval request, switch to **Surfaces**, edit the text and Apply. Return to
-**Runs & artifacts** and Approve. The simulated run completes; the newer local
-surface text remains intact. No real inference is executed in this mode.
+The default **Interactive Workspace** (IUI-4) displays two independent
+explorations side by side. Pin up to four branches; each has visible surfaces,
+its own inference composer, independent live runs/artifacts and branch-local
+chat turns. The **Graph inspector** button restores the previous single-branch
+Explorer with the DAG, historical forks, explicit convergence and replay.
+
+Try the following in simulated mode:
+
+1. On architecture, enter `approve` and target **Analysis summary**.
+2. On prototype, launch a second run targeting **Prototype notes**.
+3. While architecture waits for approval, prototype can finish independently.
+4. Edit the architecture surface text, Apply, then Approve. The original run
+   completes while the newer local surface text is preserved.
+5. Record a context turn in either branch without triggering inference.
+6. Enter a name and **Converge pinned heads**. A new comparison branch is
+   created without modifying source branches. Pin it manually if four slots
+   are already occupied.
+
+Run execution and approval still belong to the dispatcher. Simulated outputs
+are fixtures, not model-generated answers. Pins are presentation preferences
+for the current page, not durable graph state.
 
 Strict TypeScript check (requires `tsc` + `@types/node` available in the environment):
 
@@ -61,6 +77,8 @@ npm run typecheck
 - [Qualification Report (IUI-2B 3-Brick E2E + Live Ollama)](docs/QUALIFICATION-IUI-2B-E2E.md)
 - [Qualification Report (IUI-3 Projection & Explorer)](docs/QUALIFICATION-IUI-3.md)
 - [Qualification Report (IUI-3B Explorer Hardening)](docs/QUALIFICATION-IUI-3B.md)
+- [Qualification Report (IUI-4 Interactive Workspace)](docs/QUALIFICATION-IUI-4.md)
+- [ADR-009: Multi-branch workspace projection](docs/adr/ADR-009-interactive-workspace.md)
 
 ## License
 

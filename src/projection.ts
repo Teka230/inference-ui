@@ -357,6 +357,46 @@ export function projectBranchWorkspace(
   };
 }
 
+export const MAX_WORKSPACE_BRANCHES = 4;
+
+export interface InteractiveWorkspaceView {
+  schemaVersion: 'interactive-workspace/v1';
+  graphRevision: number;
+  projection: GraphProjection;
+  panels: readonly {
+    workspace: BranchWorkspaceView;
+    /** Branch-local turns only. Inherited context is described by isolation. */
+    turns: readonly { nodeId: Ref; role: string; content: string; createdSeq: number }[];
+  }[];
+}
+
+/** A single immutable graph snapshot for all visible branches and the DAG. */
+export function projectInteractiveWorkspace(
+  graph: InteractionGraph,
+  branchIds?: readonly Ref[],
+): InteractiveWorkspaceView {
+  const projection = projectGraph(graph);
+  const defaults = projection.lanes.filter((lane) => lane.parentBranchId !== null).slice(0, 2);
+  const ids = branchIds ?? (defaults.length ? defaults : projection.lanes.slice(0, 1)).map((lane) => lane.branchId);
+  if (ids.length < 1 || ids.length > MAX_WORKSPACE_BRANCHES || new Set(ids).size !== ids.length) {
+    throw new InferenceUIError('VALIDATION_ERROR', 'Workspace requires 1–4 distinct branches');
+  }
+  return {
+    schemaVersion: 'interactive-workspace/v1',
+    graphRevision: graph.revision,
+    projection,
+    panels: ids.map((branchId) => ({
+      workspace: projectBranchWorkspace(graph, branchId),
+      turns: Object.values(graph.nodes)
+        .filter((node) => node.branchId === branchId && node.payload.kind === 'chat_turn')
+        .sort((a, b) => a.createdSeq - b.createdSeq)
+        .flatMap((node) => node.payload.kind === 'chat_turn'
+          ? [{ nodeId: node.id, role: node.payload.role, content: node.payload.content, createdSeq: node.createdSeq }]
+          : []),
+    })),
+  };
+}
+
 /** Pure adapter showing the projection is directly consumable by React Flow (not a dependency). */
 export function projectToReactFlow(projection: GraphProjection): {
   nodes: ReactFlowNode[];

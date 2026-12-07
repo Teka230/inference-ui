@@ -32,6 +32,12 @@ test('simulated Explorer starts from standalone snapshot without sibling repos',
     const res = await fetch(`http://127.0.0.1:${port}/api/capabilities`);
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { mode: 'simulated', runs: true, approvals: true });
+    const viewResponse = await fetch(`http://127.0.0.1:${port}/api/workspace`);
+    assert.equal(viewResponse.status, 200);
+    const view = await viewResponse.json() as any;
+    assert.equal(view.schemaVersion, 'interactive-workspace/v1');
+    assert.equal(view.graphRevision, view.projection.revision);
+    assert.deepEqual(view.panels.map((p: any) => p.workspace.lane.name), ['architecture', 'prototype']);
   } finally {
     child.kill('SIGTERM');
     await exited;

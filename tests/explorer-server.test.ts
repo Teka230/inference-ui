@@ -416,3 +416,87 @@ test('simulated run keeps a local edit made during approval and continues withou
     await explorer.close();
   }
 });
+
+test('interactive workspace projects two isolated branches from one graph revision and rejects invalid pin lists', async () => {
+  const { runtime, explorer, call } = await startExplorer();
+  try {
+    const rootId = runtime.getState().rootNodeId;
+    const a = (await call('POST', '/api/branches', { name: 'A', fromNodeId: rootId })).data.branch.id;
+    const b = (await call('POST', '/api/branches', { name: 'B', fromNodeId: rootId })).data.branch.id;
+    await call('POST', `/api/branches/${a}/interactions`, { payload: { kind: 'chat_turn', role: 'user', content: 'alpha-only' } });
+    await call('POST', `/api/branches/${b}/interactions`, { payload: { kind: 'chat_turn', role: 'user', content: 'beta-only' } });
+    const before = runtime.getState().revision;
+    const defaultView = await call('GET', '/api/workspace');
+    assert.equal(defaultView.status, 200);
+    assert.deepEqual(defaultView.data.panels.map((p: any) => p.workspace.lane.branchId), [a, b]);
+    const result = await call('GET', `/api/workspace?branch=${b}&branch=${a}`);
+    assert.equal(result.status, 200);
+    const view = result.data;
+    assert.equal(view.schemaVersion, 'interactive-workspace/v1');
+    assert.equal(view.graphRevision, before);
+    assert.equal(view.projection.revision, before);
+    assert.deepEqual(view.panels.map((p: any) => p.workspace.graphRevision), [before, before]);
+    assert.deepEqual(view.panels.map((p: any) => p.workspace.lane.branchId), [b, a]);
+    assert.deepEqual(view.panels.map((p: any) => p.turns.map((t: any) => t.content)), [['beta-only'], ['alpha-only']]);
+    assert.ok(view.panels[0].workspace.isolation.excludedSiblingBranchIds.includes(a));
+    assert.ok(view.panels[1].workspace.isolation.excludedSiblingBranchIds.includes(b));
+    assert.equal(runtime.getState().revision, before);
+    assert.equal((await call('GET', `/api/workspace?branch=${a}&branch=${a}`)).status, 400);
+    assert.equal((await call('GET', '/api/workspace?branch=1&branch=2&branch=3&branch=4&branch=5')).status, 400);
+    assert.equal((await call('GET', '/api/workspace?branch=unknown')).status, 404);
+    assert.equal((await call('GET', '/api/workspace?branch=')).status, 400);
+    assert.equal((await call('GET', '/api/workspace', undefined, { origin: 'https://evil.example' })).status, 403);
+  } finally { await explorer.close(); }
+});
+
+test('interactive workspace observes independent live runs, local edits and explicit convergence', async () => {
+  const { runtime, explorer, call } = await startExplorer({
+    dispatcher: (rt) => createSimulatedDispatcher(rt, { stepMs: 5, answer: 'one two three four' }),
+  });
+  try {
+    const rootId = runtime.getState().rootNodeId;
+    const a = (await call('POST', '/api/branches', { name: 'A', fromNodeId: rootId })).data.branch.id;
+    const b = (await call('POST', '/api/branches', { name: 'B', fromNodeId: rootId })).data.branch.id;
+    const create = async (branchId: string) => (await call('POST', `/api/branches/${branchId}/surfaces`, {
+      surfaceKind: 'out', title: 'Summary',
+      descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [] } },
+      initialState: { text: '' },
+    })).data.surface;
+    const sa = await create(a), sb = await create(b);
+    const started = await Promise.all([
+      call('POST', `/api/branches/${a}/runs`, { prompt: 'approve', targetSurfaceId: sa.id }),
+      call('POST', `/api/branches/${b}/runs`, { prompt: 'other branch', targetSurfaceId: sb.id }),
+    ]);
+    assert.deepEqual(started.map((r) => r.status), [202, 202]);
+    const [ra, rb] = started.map((r) => r.data.runId);
+    const getView = async () => (await call('GET', `/api/workspace?branch=${a}&branch=${b}`)).data;
+    const view = await waitFor(async () => {
+      const v = await getView();
+      return v.panels[0].workspace.runs[0]?.status === 'awaiting_approval' &&
+        v.panels[1].workspace.runs[0]?.status === 'completed' ? v : null;
+    });
+    assert.equal(view.panels[0].workspace.runs[0].id, ra);
+    assert.equal(view.panels[1].workspace.runs[0].id, rb);
+    assert.deepEqual(view.panels[0].workspace.artifacts, []);
+    assert.equal(view.panels[1].workspace.artifacts.length, 1);
+    const local = await call('POST', `/api/branches/${a}/surfaces/${sa.id}/mutate`, {
+      statePatch: { text: 'A manual edit' }, expectedSurfaceRevision: view.panels[0].workspace.surfaces[0].revision,
+    });
+    assert.equal(local.status, 200);
+    assert.equal((await call('POST', `/api/runs/${ra}/approval`, { approvalId: `apr-${ra}`, decision: 'approve' })).status, 200);
+    const completed = await waitFor(async () => {
+      const v = await getView();
+      return v.panels[0].workspace.runs[0].status === 'completed' ? v : null;
+    });
+    const heads = completed.panels.map((p: any) => p.workspace.lane.headNodeId);
+    assert.equal(completed.panels[0].workspace.surfaces[0].state.text, 'A manual edit');
+    assert.equal(completed.panels[1].workspace.surfaces[0].state.text, 'one two three four');
+    const joined = await call('POST', '/api/converge', { name: 'Compare', sourceNodeIds: heads, strategy: 'comparison' });
+    assert.equal(joined.status, 200);
+    const final = runtime.getState();
+    assert.ok(final.branches[joined.data.targetBranch.id]);
+    assert.equal(final.branches[a].headNodeId, heads[0]);
+    assert.equal(final.branches[b].headNodeId, heads[1]);
+    assert.equal((await call('POST', '/api/replay/verify')).data.deterministic, true);
+  } finally { await explorer.close(); }
+});

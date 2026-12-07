@@ -167,3 +167,95 @@ test('Explorer holds the editor during keyboard transition from field to Apply',
   assert.equal(getField(), field);
   assert.equal(getField().value, 'draft');
 });
+
+const multiView = (ids: string[], revision = 1, bRun: any = null, aSurface = surface) => ({
+  schemaVersion: 'interactive-workspace/v1', graphRevision: revision,
+  projection: { ...projection, revision },
+  panels: ids.map((id) => ({
+    workspace: { ...workspace(id), graphRevision: revision, surfaces: id === 'A' ? [aSurface] : [],
+      runs: id === 'B' && bRun ? [bRun] : [] },
+    turns: [{ nodeId: `turn-${id}`, role: 'user', content: `private-${id}`, createdSeq: 1 }],
+  })),
+});
+const idsFromPath = (path: string) => {
+  const ids = new URL(path, 'http://localhost').searchParams.getAll('branch');
+  return ids.length ? ids : ['A', 'B'];
+};
+
+test('workspace renders simultaneous surfaces and branch-local chat; drafts do not freeze sibling runs', async () => {
+  let revision = 1;
+  let bRun: any = null;
+  let aSurface = surface;
+  const h = harness(async (path) => response(multiView(idsFromPath(path), revision, bRun, aSurface)));
+  await h.evaluate("switchView('workspace')");
+  const grid = h.get('workspace-grid');
+  assert.equal(grid.children.length, 2);
+  const [a, b] = grid.children;
+  assert.match(a.text(), /private-A/);
+  assert.doesNotMatch(a.text(), /private-B/);
+  assert.match(b.text(), /private-B/);
+  assert.doesNotMatch(b.text(), /private-A/);
+  const field = a.all().find((e) => e.getAttribute('aria-label') === 'Summary: text')!;
+  const region = a.all().find((e) => e.getAttribute('aria-label') === 'Surfaces')!;
+  assert.ok(field);
+  h.doc.activeElement = field;
+  field.value = 'unsaved draft';
+  region.send('focusin');
+  revision += 1;
+  aSurface = { ...surface, revision: 4, state: { text: 'new remote state' } };
+  bRun = { id: 'run-B', status: 'completed', lastExecutionSeq: 5, outputText: 'B finished' };
+  await h.evaluate('refresh()');
+  assert.equal(grid.children[0], a);
+  assert.equal(a.all().find((e) => e.getAttribute('aria-label') === 'Summary: text'), field);
+  assert.equal(field.value, 'unsaved draft');
+  assert.match(b.text(), /B finished/);
+  assert.doesNotMatch(a.text(), /B finished/);
+  h.doc.activeElement = null;
+  region.send('focusout', { relatedTarget: null });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(a.all().find((e) => e.getAttribute('aria-label') === 'Summary: text')!.value, 'new remote state');
+});
+
+test('workspace sends run requests only to the branch owning each composer', async () => {
+  const calls: { path: string; body: any }[] = [];
+  const h = harness(async (path, init) => {
+    if (init.method === 'POST') {
+      calls.push({ path, body: JSON.parse(init.body) });
+      return response({ runId: 'run' });
+    }
+    return response(multiView(idsFromPath(path)));
+  });
+  h.evaluate("state.caps = {mode:'simulated', runs:true, approvals:true}");
+  await h.evaluate("switchView('workspace')");
+  const [a, b] = h.get('workspace-grid').children;
+  for (const [panel, prompt, target] of [[a, 'alpha', 'surface-A'], [b, 'beta', '']] as const) {
+    panel.all().find((e) => e.getAttribute('aria-label') === 'Run prompt')!.value = prompt;
+    panel.all().find((e) => e.getAttribute('aria-label') === 'Target surface')!.value = target;
+    panel.all().find((e) => e.tagName === 'BUTTON' && e.text() === 'Run')!.send('click');
+  }
+  await tick();
+  assert.deepEqual(calls, [
+    { path: '/api/branches/A/runs', body: { prompt: 'alpha', targetSurfaceId: 'surface-A' } },
+    { path: '/api/branches/B/runs', body: { prompt: 'beta', targetSurfaceId: null } },
+  ]);
+});
+
+test('workspace ignores late snapshot after unpinning and keeps the remaining branch', async () => {
+  let delayed: ((value: unknown) => void) | undefined;
+  let delay = false;
+  const h = harness(async (path) => {
+    const ids = idsFromPath(path);
+    if (delay && ids.length === 2) return new Promise((resolve) => { delayed = resolve; });
+    return response(multiView(ids));
+  });
+  await h.evaluate("switchView('workspace')");
+  delay = true;
+  const old = h.evaluate('refresh()');
+  await tick();
+  assert.ok(delayed);
+  await h.evaluate("unpinBranch('B')");
+  delayed(response(multiView(['A', 'B'])));
+  await old;
+  assert.equal(h.get('workspace-grid').children.length, 1);
+  assert.equal(h.get('workspace-grid').children[0].getAttribute('data-branch-id'), 'A');
+});

@@ -12,7 +12,7 @@ import {
   type Ref,
 } from './contracts.ts';
 import { canonicalJson, sha256Hex } from './graph.ts';
-import { projectBranchWorkspace, projectGraph } from './projection.ts';
+import { projectBranchWorkspace, projectGraph, projectInteractiveWorkspace, MAX_WORKSPACE_BRANCHES } from './projection.ts';
 import type { InteractionRuntime } from './runtime.ts';
 
 /**
@@ -202,6 +202,14 @@ export function createExplorerServer(options: ExplorerOptions): ExplorerServer {
         }
         if (path === '/api/projection') {
           return json(200, projectGraph(runtime.getState()));
+        }
+        if (path === '/api/workspace') {
+          const ids = url.searchParams.getAll('branch');
+          if (ids.length > MAX_WORKSPACE_BRANCHES || new Set(ids).size !== ids.length) {
+            throw new HttpError(400, 'invalid_workspace', 'Select at most four distinct branches');
+          }
+          return json(200, projectInteractiveWorkspace(runtime.getState(),
+            ids.length ? ids.map((id) => asString(id, 'branch', 256)) : undefined));
         }
         const workspace = /^\/api\/branches\/([^/]+)\/workspace$/.exec(path);
         if (workspace) {

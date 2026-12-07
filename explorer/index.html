@@ -11,18 +11,26 @@
     <h1>Inference UI Explorer</h1>
     <span id="graph-title" class="muted"></span>
     <span class="spacer"></span>
+    <button id="view-workspace" aria-pressed="true">Workspace</button>
+    <button id="view-explorer" aria-pressed="false">Graph inspector</button>
     <span id="mode-badge" class="badge"></span>
     <span id="revision" class="badge">rev –</span>
     <span id="sse-status" class="badge bad">events offline</span>
   </header>
   <div id="error-banner" role="alert" hidden></div>
-  <main id="layout">
+  <main id="layout" data-view="workspace">
+    <section id="multi-workspace" aria-label="Interactive workspace">
+      <h2>Interactive workspace</h2>
+      <p class="muted">Pin independent explorations, edit surfaces, run inference in parallel and converge explicitly.</p>
+      <div id="workspace-toolbar"></div>
+      <div id="workspace-grid" aria-label="Pinned branches"></div>
+    </section>
     <section id="dag-panel" aria-label="Interaction graph">
       <h2>Exploration graph</h2>
       <div id="dag-scroll"><svg id="dag" role="group" aria-label="Interaction DAG — Tab to navigate, Enter or Space to select"></svg></div>
       <div id="node-actions"></div>
     </section>
-    <section id="workspace" aria-label="Branch workspace"></section>
+    <section id="workspace" aria-label="Branch workspace" hidden></section>
     <aside id="inspector" aria-label="Provenance inspector"></aside>
   </main>
   <script src="/app.js"></script>
