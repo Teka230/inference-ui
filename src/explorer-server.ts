@@ -72,6 +72,14 @@ const ALLOWED_INTERACTION_KINDS = ['chat_turn', 'system_note'];
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
+function statusForDecision(code: string | undefined, applied: boolean): number {
+  if (applied) return 200;
+  if (code === 'INVALID_STEERING') return 404;
+  if (code === 'HUMAN_DECISION_REQUIRED') return 403;
+  if (code === 'STALE_CHECKPOINT' || code === 'INVALID_CHECKPOINT') return 409;
+  return 400;
+}
+
 function statusForCode(code: InferenceUIErrorCode): number {
   switch (code) {
     case 'REVISION_CONFLICT':
@@ -261,6 +269,23 @@ export function createExplorerServer(options: ExplorerOptions): ExplorerServer {
       }
 
       const body = await readJsonBody(req);
+
+      const checkpointDecision = /^\/api\/steerings\/([^/]+)\/decision$/.exec(path);
+      if (checkpointDecision) {
+        if (!options.universe) {
+          return json(404, { error: 'universe_unavailable', message: 'No addressable universe is attached' });
+        }
+        if (typeof body.decision !== 'string') {
+          throw new HttpError(400, 'invalid_body', 'decision must be a string');
+        }
+        const result = options.universe.decideSteeringCheckpoint(segment(checkpointDecision[1]), actor, body.decision);
+        return json(statusForDecision(result.code, result.status === 'applied'), {
+          status: result.status,
+          error: result.code ?? null,
+          message: result.message ?? null,
+          checkpoint: result.value?.checkpoint ?? null,
+        });
+      }
 
       if (path === '/api/branches') {
         const mode = body.nativeSessionMode ?? 'none';

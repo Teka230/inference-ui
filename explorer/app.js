@@ -608,6 +608,30 @@ function renderUniverse() {
     return;
   }
   panel.hidden = false;
+  const openCheckpoints = universe.steerings.filter((item) => item.checkpoint && item.checkpoint.status === 'open');
+  if (!openCheckpoints.length) {
+    body.append(el('p', { class: 'muted checkpoint-card' }, 'No open steering checkpoint.'));
+  }
+  for (const item of openCheckpoints) {
+    const target = universe.objects.find((object) => object.id === item.targetId);
+    const targetText = target
+      ? `${target.type}${target.label ? ` ${target.label}` : ''} · ${target.id} · rev ${target.revision}`
+      : item.targetId;
+    body.append(el('article', { class: 'card checkpoint-card' },
+      el('h3', {}, 'Open checkpoint'),
+      el('dl', { class: 'kv' },
+        el('dt', {}, 'Steering'), el('dd', {}, item.id),
+        el('dt', {}, 'Agent'), el('dd', {}, item.actorId),
+        el('dt', {}, 'Intent'), el('dd', {}, item.intent),
+        el('dt', {}, 'Target'), el('dd', {}, targetText),
+        el('dt', {}, 'Suspended action'), el('dd', {}, item.checkpoint.action),
+      ),
+      el('p', { class: 'muted' }, 'Resume or reject sends the human decision to the engine. The suspended action stays unexecuted.'),
+      el('div', { class: 'row' },
+        el('button', { class: 'primary', onclick: () => act(() => api('POST', `/api/steerings/${encodeURIComponent(item.id)}/decision`, { decision: 'resume' })) }, 'Resume'),
+        el('button', { class: 'danger', onclick: () => act(() => api('POST', `/api/steerings/${encodeURIComponent(item.id)}/decision`, { decision: 'reject' })) }, 'Reject'),
+      )));
+  }
   const objectLine = (object) => {
     const order = object.surfaceOrder && object.surfaceOrder.length ? ` · order ${object.surfaceOrder.join(', ')}` : '';
     const label = object.label ? `${object.label} · ` : '';

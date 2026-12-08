@@ -69,4 +69,5 @@ ul.plain li { padding: 4px 0; border-bottom: 1px solid var(--line); }
 #universe-panel { margin: 0 12px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
 #universe-panel[hidden] { display: none; }
 #universe-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.checkpoint-card { grid-column: 1 / -1; }
 @media (max-width: 1100px) { #layout { grid-template-columns: 1fr; } }

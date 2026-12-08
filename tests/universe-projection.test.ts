@@ -61,7 +61,7 @@ test('projectUniverse is deterministic, read-only and free of layout coordinates
     assert.equal(first.links[0]?.type, 'informs');
     assert.equal(first.grants[0]?.mode, 'shared');
     assert.equal(first.steerings[0]?.effectiveMode, 'shared');
-    assert.deepEqual(first.steerings[0]?.checkpoint, { status: 'open', action: 'remove' });
+    assert.deepEqual(first.steerings[0]?.checkpoint, { status: 'open', action: 'remove', decidedBy: null });
     assert.deepEqual(first.tombstones, [first.objects.find((object) => object.removed)?.id]);
     const encoded = JSON.stringify(first);
     assert.equal(encoded.includes('"position"'), false);

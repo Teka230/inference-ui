@@ -22,7 +22,7 @@ export interface SteeringEnvelope {
 }
 export interface UniverseResult<T = unknown> { status: 'applied' | 'proposed' | 'observed' | 'refused'; evidence: 'qualified' | 'simulated'; value?: T; code?: string; message?: string; }
 export interface AgentProposal { id: Ref; kind: 'surface' | 'extension'; targetId: Ref; payload: Record<string, unknown>; status: 'pending' | 'approved' | 'rejected' | 'stale'; evidence: 'simulated'; }
-export interface SteeringCheckpoint { status: 'open' | 'resumed' | 'rejected'; action: UniverseAction; payload: Record<string, unknown>; decidedBy?: Ref; }
+export interface SteeringCheckpoint { status: 'open' | 'resumed' | 'rejected'; action: UniverseAction; payload: Record<string, unknown>; decidedBy?: Ref; targetRevision?: number; }
 export interface ContextualSteering {
   id: Ref; actorId: Ref; targetId: Ref; targetRevision: number; intent: ContextualSteeringIntent;
   requestedMode: AutonomyMode; effectiveMode: AutonomyMode; grantId: Ref; contextRefs: readonly Ref[];
@@ -387,7 +387,8 @@ export class AgentUniverse {
       if (['remove', 'connect', 'create', 'checkpoint'].includes(input.action)) {
         const grant = this.#grants.get(steering.grantId);
         if (!grant || grant.revoked || grant.actorId !== input.actor.id || grant.objectId !== steering.targetId) return this.#reject(env, 'AUTHORITY_DENIED', 'The steering grant is absent, revoked or outside this target.');
-        const updated = { ...steering, checkpoint: { status: 'open' as const, action: input.action, payload: structuredClone(input.payload ?? {}) } };
+        const target = this.#objects.get(steering.targetId);
+        const updated = { ...steering, checkpoint: { status: 'open' as const, action: input.action, payload: structuredClone(input.payload ?? {}), ...(target ? { targetRevision: target.revision } : {}) } };
         this.#record('steering_checkpoint_opened', env, { steeringId, checkpoint: structuredClone(updated.checkpoint) });
         this.#steerings.set(steeringId, updated);
         return { status: 'proposed', evidence: 'qualified', value: structuredClone(updated.checkpoint) };
@@ -403,20 +404,25 @@ export class AgentUniverse {
       if (!['manual', 'shared', 'autonomous'].includes(requestedMode)) return this.#reject(env, 'VALIDATION_ERROR', 'Requested steering mode is invalid.');
       if (actor.kind !== 'agent' || actor.id !== steering.actorId) return this.#reject(env, 'AUTHORITY_DENIED', 'Only the steered agent can request a mode change, and it cannot grant itself authority.');
       if (steering.checkpoint?.status === 'open') return this.#reject(env, 'CHECKPOINT_OPEN', 'A human decision is required before this steering can continue.');
-      const checkpoint: SteeringCheckpoint = { status: 'open', action: 'checkpoint', payload: { requestedMode } };
+      const target = this.#objects.get(steering.targetId);
+      const checkpoint: SteeringCheckpoint = { status: 'open', action: 'checkpoint', payload: { requestedMode }, ...(target ? { targetRevision: target.revision } : {}) };
       this.#record('steering_checkpoint_opened', env, { steeringId, checkpoint });
       this.#steerings.set(steeringId, { ...steering, checkpoint });
       return { status: 'proposed', evidence: 'qualified', value: structuredClone(checkpoint) };
     });
   }
-  decideSteeringCheckpoint(steeringId: Ref, actor: Actor, decision: 'resume' | 'reject'): UniverseResult<ContextualSteering> {
+  decideSteeringCheckpoint(steeringId: Ref, actor: Actor, decision: string): UniverseResult<ContextualSteering> {
     return this.#atomic(() => {
       const current = this.#steerings.get(steeringId);
-      if (actor.kind !== 'user') return { status: 'refused', evidence: 'qualified', code: 'HUMAN_DECISION_REQUIRED', message: 'Only a human can decide a steering checkpoint.' };
-      if (!current?.checkpoint || current.checkpoint.status !== 'open') return { status: 'refused', evidence: 'qualified', code: 'INVALID_CHECKPOINT', message: 'No open steering checkpoint exists.' };
-      if (decision !== 'resume' && decision !== 'reject') return { status: 'refused', evidence: 'qualified', code: 'VALIDATION_ERROR', message: 'Checkpoint decision is invalid.' };
+      const env: SteeringEnvelope = { actor, targetId: current?.targetId ?? steeringId, intent: current?.intent ?? 'correct', action: 'checkpoint', correlationId: current?.correlationId ?? this.#idFor('corr') };
+      if (actor.kind !== 'user') return this.#reject(env, 'HUMAN_DECISION_REQUIRED', 'Only a human can decide a steering checkpoint.');
+      if (!current) return this.#reject(env, 'INVALID_STEERING', 'Steering does not exist.');
+      if (!current.checkpoint || current.checkpoint.status !== 'open') return this.#reject(env, 'INVALID_CHECKPOINT', 'No open steering checkpoint exists.');
+      if (decision !== 'resume' && decision !== 'reject') return this.#reject(env, 'VALIDATION_ERROR', 'Checkpoint decision is invalid.');
+      const openedAt = current.checkpoint.targetRevision;
+      const target = this.#objects.get(current.targetId);
+      if (openedAt !== undefined && (!target || this.#removed.has(current.targetId) || target.revision !== openedAt)) return this.#reject(env, 'STALE_CHECKPOINT', 'The steering target changed after this checkpoint was opened.');
       const steering = { ...current, checkpoint: { ...current.checkpoint, status: decision === 'resume' ? 'resumed' as const : 'rejected' as const, decidedBy: actor.id } };
-      const env: SteeringEnvelope = { actor, targetId: steering.targetId, intent: steering.intent, action: 'checkpoint', correlationId: steering.correlationId };
       this.#record('steering_checkpoint_decided', env, { steeringId, decision, checkpoint: structuredClone(steering.checkpoint) });
       this.#steerings.set(steeringId, steering);
       return { status: 'applied', evidence: 'qualified', value: structuredClone(steering) };

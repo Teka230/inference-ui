@@ -29,7 +29,7 @@ export interface UniverseSteeringProjection {
   intent: string;
   requestedMode: string;
   effectiveMode: string;
-  checkpoint: { status: string; action: string } | null;
+  checkpoint: { status: string; action: string; decidedBy: string | null } | null;
 }
 
 export interface UniverseLinkProjection {
@@ -116,7 +116,7 @@ export function projectUniverse(universe: AgentUniverse): UniverseProjection {
     requestedMode: steering.requestedMode,
     effectiveMode: steering.effectiveMode,
     checkpoint: steering.checkpoint
-      ? { status: steering.checkpoint.status, action: steering.checkpoint.action }
+      ? { status: steering.checkpoint.status, action: steering.checkpoint.action, decidedBy: steering.checkpoint.decidedBy ?? null }
       : null,
   })).sort(byId);
   const links = [...universe.links.values()].map((link): UniverseLinkProjection => ({
