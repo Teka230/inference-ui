@@ -1,4 +1,4 @@
-# ADR-010 — Persistance de l'AgentUniverse
+# ADR-012 — Persistance de l'AgentUniverse
 
 - **Statut** : Accepté (IUI-5D)
 

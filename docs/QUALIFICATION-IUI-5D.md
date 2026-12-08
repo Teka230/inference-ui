@@ -11,7 +11,7 @@
 - `AgentUniverse.restore(store)` rejoue les journaux sans appeler d'adaptateur, puis valide les références workspace/graph/branch/surface/grant. Une référence absente ou divergente échoue fermé.
 - Une proposition de surface fondée sur une révision du graphe dépassée devient `stale`; une décision et une révocation persistées restent définitives au redémarrage.
 
-Le nouveau contrat est décrit dans [ADR-010](adr/ADR-010-persistent-agent-universe.md). ADR-007 et ADR-009 restent inchangés.
+Le nouveau contrat est décrit dans [ADR-012](adr/ADR-012-persistent-agent-universe.md). ADR-007, ADR-009, ADR-010 et ADR-011 restent inchangés.
 
 ## Preuves exécutées
 
