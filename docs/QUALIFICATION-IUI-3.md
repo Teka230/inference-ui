@@ -32,5 +32,24 @@
 
 ## 3. Non prouvé / QA manuelle restante
 
-- **QA navigateur interactive** : les tests prouvent le rendu statique, l'absence de sinks dangereux, le gateway HTTP/SSE et les transitions d'état ; l'inspection visuelle SVG et les interactions souris/clavier dans un navigateur réel (`npm run explorer` sur `http://127.0.0.1:8790`) restent à vérifier manuellement.
+- **QA IUI-3B** : un parcours interactif a depuis été réalisé dans un navigateur in-app sur une copie isolée du dépôt. La navigation clavier et l'édition déclarative pendant un run simulé ont été observées; une qualification visuelle complète dans Chrome desktop reste à faire.
 - **Renderer A2UI complet & sandbox `code-based`** : volontairement hors périmètre IUI-3 (`declarative` utilise une preview minimale sûre et `code-based` affiche uniquement ses métadonnées).
+
+---
+
+## 4. Complément de qualification — IUI-3B
+
+- **Date** : 2026-12-07
+- **Branche locale** : `feat/iui-3b-explorer-qualification` (aucun commit ni push)
+
+| Vérification | Résultat observé |
+| --- | --- |
+| Suite complète après les corrections | **37/37 PASS**, `0` fail, `0` skipped |
+| TypeScript strict | **PASS**, `0` erreur |
+| Syntaxe du client Explorer | **PASS**, `node --check explorer/app.js` |
+| Launcher simulé sans dépôt frère | **PASS** : copie temporaire sans `inference-connect`, démarrage Node sur `PORT=0`, UI et API accessibles |
+| Navigation clavier du DAG | **Observée** : flèche directionnelle sélectionne le nœud voisin; nœuds et branches exposés comme boutons clavier |
+| Édition déclarative pendant un run | **Observée** : mutation utilisateur acceptée, valeur conservée; l'écriture tardive du run est rejetée avec `STALE_SURFACE_UPDATE` |
+| Réponses de rafraîchissement hors ordre | Protection par séquence ajoutée dans le client; injection déterministe d'une réponse réseau hors ordre **non effectuée** |
+
+Le launcher simulé est autonome à l'exécution. La suite E2E trois briques et le mode Ollama live utilisent toujours les dépôts frères; cette tranche ne prétend pas rendre toute la suite installable hors de l'écosystème.

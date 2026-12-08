@@ -18,6 +18,8 @@ const state = {
   inspect: null,
   replay: null,
   pendingRender: false,
+  focusNodeAfterRefresh: null,
+  universe: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -51,6 +53,46 @@ function svgEl(tag, attrs, ...children) {
 
 const safeClass = (s) => String(s).replace(/[^a-z_]/g, '');
 const short = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
+
+function nearestNodeInDirection(node, key) {
+  const vectors = {
+    ArrowLeft: [-1, 0],
+    ArrowRight: [1, 0],
+    ArrowUp: [0, -1],
+    ArrowDown: [0, 1],
+  };
+  const vector = vectors[key];
+  if (!vector || !state.projection) return null;
+  let nearest = null;
+  let nearestScore = Infinity;
+  for (const candidate of state.projection.nodes) {
+    if (candidate.id === node.id) continue;
+    const dx = candidate.position.x - node.position.x;
+    const dy = candidate.position.y - node.position.y;
+    const primary = dx * vector[0] + dy * vector[1];
+    if (primary <= 0) continue;
+    const secondary = Math.abs(dx * vector[1] - dy * vector[0]);
+    const score = primary + secondary * 2;
+    if (score < nearestScore) {
+      nearest = candidate;
+      nearestScore = score;
+    }
+  }
+  return nearest;
+}
+
+function focusDagNode(nodeId) {
+  const nodes = [...$('dag').querySelectorAll('[data-node-id]')];
+  nodes.find((node) => node.getAttribute('data-node-id') === nodeId)?.focus();
+}
+
+function selectDagNode(node, restoreFocus = false) {
+  state.nodeId = node.id;
+  state.branchId = node.branchId;
+  state.focusNodeAfterRefresh = restoreFocus ? node.id : null;
+  inspect('node', node.id);
+  refresh();
+}
 
 async function api(method, path, body) {
   const init = { method, headers: { accept: 'application/json' } };
@@ -105,19 +147,31 @@ function parseValue(text) {
 
 /* ---------- data loading ---------- */
 
+let refreshSequence = 0;
 async function refresh() {
+  const sequence = ++refreshSequence;
   try {
     const projection = await api('GET', '/api/projection');
-    state.projection = projection;
-    if (!state.branchId || !projection.lanes.some((l) => l.branchId === state.branchId)) {
-      state.branchId = projection.lanes.length ? projection.lanes[0].branchId : null;
-    }
-    state.workspace = state.branchId
-      ? await api('GET', `/api/branches/${encodeURIComponent(state.branchId)}/workspace`)
+    if (sequence !== refreshSequence) return;
+    const branchId = state.branchId && projection.lanes.some((l) => l.branchId === state.branchId)
+      ? state.branchId
+      : (projection.lanes[0]?.branchId ?? null);
+    const workspace = branchId
+      ? await api('GET', `/api/branches/${encodeURIComponent(branchId)}/workspace`)
       : null;
+    const universe = state.caps.universe ? await api('GET', '/api/universe') : null;
+    if (sequence !== refreshSequence) return;
+    state.projection = projection;
+    state.branchId = branchId;
+    state.workspace = workspace;
+    state.universe = universe;
     renderAll();
+    if (state.focusNodeAfterRefresh) {
+      focusDagNode(state.focusNodeAfterRefresh);
+      state.focusNodeAfterRefresh = null;
+    }
   } catch (err) {
-    showError(err);
+    if (sequence === refreshSequence) showError(err);
   }
 }
 
@@ -136,6 +190,7 @@ function renderAll() {
     renderWorkspace();
   }
   renderInspector();
+  renderUniverse();
 }
 
 /* ---------- top bar ---------- */
@@ -175,11 +230,19 @@ function renderDag() {
       x: 4, y, width: width - 8, height: 96, rx: 8,
       class: `lane-bg${selected ? ' selected' : ''}`,
     });
-    const label = svgEl('text', { x: 12, y: y + 22, class: 'lane-label' },
+    const label = svgEl('text', {
+      x: 12, y: y + 22, class: 'lane-label', role: 'button',
+      tabindex: selected ? 0 : -1, 'aria-label': `Select branch ${lane.name}`,
+    },
       `${short(lane.name, 16)} · ${lane.status}`);
     const select = () => { state.branchId = lane.branchId; refresh(); };
     bg.addEventListener('click', select);
     label.addEventListener('click', select);
+    label.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      select();
+    });
     svg.append(bg, label);
   }
 
@@ -202,18 +265,30 @@ function renderDag() {
     if (n.headOfBranchIds.length) classes.push('head');
     if (n.id === state.nodeId) classes.push('selected');
     if (state.marked.has(n.id)) classes.push('marked');
-    const g = svgEl('g', { class: classes.join(' '), transform: `translate(${at.x - NODE_W / 2}, ${at.y - NODE_H / 2})` });
+    const g = svgEl('g', {
+      class: classes.join(' '), transform: `translate(${at.x - NODE_W / 2}, ${at.y - NODE_H / 2})`,
+      role: 'button', tabindex: state.nodeId ? (state.nodeId === n.id ? 0 : -1) : (p.nodes[0]?.id === n.id ? 0 : -1),
+      'aria-label': `${n.label}: ${n.summary}`, 'data-node-id': n.id,
+      'aria-keyshortcuts': 'ArrowLeft ArrowRight ArrowUp ArrowDown Enter Space',
+    });
     g.append(
       svgEl('rect', { width: NODE_W, height: NODE_H }),
       svgEl('text', { x: 8, y: 17 }, short(n.label, 20)),
       svgEl('text', { x: 8, y: 33 }, short(n.summary, 24)),
       svgEl('title', {}, `${n.id}\n${n.summary}`),
     );
-    g.addEventListener('click', () => {
-      state.nodeId = n.id;
-      state.branchId = n.branchId;
-      inspect('node', n.id);
-      refresh();
+    g.addEventListener('click', () => selectDagNode(n));
+    g.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        selectDagNode(n, true);
+        return;
+      }
+      const neighbor = nearestNodeInDirection(n, event.key);
+      if (neighbor) {
+        event.preventDefault();
+        selectDagNode(neighbor, true);
+      }
     });
     svg.append(g);
   }
@@ -324,7 +399,7 @@ function surfaceMeta(surface) {
   );
 }
 
-function renderSurface(surface) {
+function renderSurface(surface, branchId) {
   const card = el('div', { class: 'card' }, el('h3', {}, surface.title), surfaceMeta(surface));
   if (surface.mode === 'component-based') {
     card.append(el('div', { class: 'muted' }, `component ${surface.descriptor.componentId} — local edits trigger no inference`));
@@ -332,13 +407,13 @@ function renderSurface(surface) {
     for (const [key, value] of entries) {
       const input = el('input', { value: typeof value === 'string' ? value : JSON.stringify(value), 'aria-label': key });
       card.append(el('div', { class: 'row' }, el('span', { class: 'muted' }, key), input,
-        el('button', { onclick: () => act(() => mutate(surface, { [key]: parseValue(input.value) })) }, 'Apply')));
+        el('button', { onclick: () => act(() => mutate(surface, { [key]: parseValue(input.value) }, branchId)) }, 'Apply')));
     }
     const k = el('input', { placeholder: 'key', 'aria-label': 'New state key' });
     const v = el('input', { placeholder: 'value (JSON or text)', 'aria-label': 'New state value' });
     card.append(el('div', { class: 'row' }, k, v, el('button', { onclick: () => {
       if (!k.value.trim()) return;
-      act(() => mutate(surface, { [k.value.trim()]: parseValue(v.value) }));
+      act(() => mutate(surface, { [k.value.trim()]: parseValue(v.value) }, branchId));
     } }, 'Set')));
   } else if (surface.mode === 'declarative') {
     card.append(el('div', { class: 'muted' }, `dialect ${surface.descriptor.dialect} — minimal safe preview, not a full A2UI renderer`));
@@ -349,6 +424,14 @@ function renderSurface(surface) {
       else if (block.type === 'status') card.append(el('div', { class: 'block-status' }, `● ${block.label ?? ''}`));
       else card.append(el('div', {}, block.text ?? ''));
     }
+    const textState = el('textarea', {
+      value: typeof surface.state.text === 'string' ? surface.state.text : '',
+      'aria-label': `${surface.title} text state`,
+      placeholder: 'Surface text state',
+    });
+    card.append(el('div', { class: 'surface-editor' },
+      el('label', {}, 'Editable text state', textState),
+      el('button', { onclick: () => act(() => mutate(surface, { text: textState.value }, branchId)) }, 'Apply text')));
     card.append(el('pre', {}, JSON.stringify(surface.state, null, 2)));
   } else {
     card.append(
@@ -364,15 +447,27 @@ function renderSurface(surface) {
   return card;
 }
 
-function mutate(surface, patch) {
-  return api('POST', `/api/branches/${encodeURIComponent(state.branchId)}/surfaces/${encodeURIComponent(surface.id)}/mutate`, {
-    statePatch: patch, expectedSurfaceRevision: surface.revision, recordNode: true,
-  });
+async function mutate(surface, patch, branchId = state.branchId) {
+  const workspacePath = `/api/branches/${encodeURIComponent(branchId)}/workspace`;
+  const mutationPath = `/api/branches/${encodeURIComponent(branchId)}/surfaces/${encodeURIComponent(surface.id)}/mutate`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const workspace = await api('GET', workspacePath);
+    const currentSurface = workspace.surfaces.find((candidate) => candidate.id === surface.id);
+    if (!currentSurface) throw new Error(`Surface "${surface.id}" is no longer on this branch`);
+    try {
+      return await api('POST', mutationPath, {
+        statePatch: patch, expectedSurfaceRevision: currentSurface.revision, recordNode: true,
+      });
+    } catch (err) {
+      if (err.code !== 'REVISION_CONFLICT' || attempt === 2) throw err;
+    }
+  }
+  throw new Error('Surface changed repeatedly while applying the edit');
 }
 
 function renderSurfaces(root, ws) {
   if (!ws.surfaces.length) root.append(el('div', { class: 'muted' }, 'No surface on this branch yet.'));
-  for (const surface of ws.surfaces) root.append(renderSurface(surface));
+  for (const surface of ws.surfaces) root.append(renderSurface(surface, ws.lane.branchId));
   const title = el('input', { placeholder: 'Surface title', 'aria-label': 'Surface title' });
   const mode = el('select', { 'aria-label': 'Surface mode' },
     el('option', { value: 'component-based' }, 'component-based'),
@@ -500,6 +595,43 @@ function renderInspector() {
       try { state.replay = await api('POST', '/api/replay/verify', {}); } catch (err) { showError(err); }
       renderInspector();
     } }, 'Verify replay'), result)));
+}
+
+function renderUniverse() {
+  const panel = $('universe-panel');
+  const body = $('universe-body');
+  if (!panel || !body) return;
+  body.replaceChildren();
+  const universe = state.universe;
+  if (!state.caps.universe || !universe || universe.readOnly !== true) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const objectLine = (object) => {
+    const order = object.surfaceOrder && object.surfaceOrder.length ? ` · order ${object.surfaceOrder.join(', ')}` : '';
+    return `${object.type} ${object.id} · rev ${object.revision}${object.branchId ? ` · ${object.branchId}` : ''}${order}`;
+  };
+  const sections = [
+    ['Workspaces', universe.workspaces.map((item) => `${item.title} · ${item.id} · ${item.graphId} · rev ${item.revision}`)],
+    ['Objects', universe.objects.filter((item) => !item.removed).map(objectLine)],
+    ['Grants', universe.grants.map((item) => `${item.id} · ${item.actorId} · ${item.mode} · ${item.actions.join(', ')} · ${item.objectId}${item.revoked ? ' · revoked' : ''}`)],
+    ['Steerings', universe.steerings.map((item) => {
+      const checkpoint = item.checkpoint ? ` · checkpoint ${item.checkpoint.status}/${item.checkpoint.action}` : '';
+      return `${item.id} · ${item.intent} · ${item.effectiveMode} · ${item.targetId}${checkpoint}`;
+    })],
+    ['Links', universe.links.map((item) => `${item.type} · ${item.fromId} → ${item.toId}`)],
+    ['Tombstones', universe.tombstones.map((id) => {
+      const object = universe.objects.find((item) => item.id === id);
+      return object ? objectLine(object) : id;
+    })],
+  ];
+  for (const [title, lines] of sections) {
+    const list = el('ul', { class: 'plain' });
+    if (!lines.length) list.append(el('li', { class: 'muted' }, 'None'));
+    for (const line of lines) list.append(el('li', {}, line));
+    body.append(el('section', {}, el('h3', {}, title), list));
+  }
 }
 
 /* ---------- live events ---------- */
