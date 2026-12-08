@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
   InferenceUIError,
+  type Actor,
   type InteractionEvent,
   type InteractionGraph,
   type Ref,
@@ -42,6 +43,15 @@ export interface AttachRuntimeOptions {
   checkpointEvery?: number;
 }
 
+export interface UniverseJournalEvent {
+  seq: number;
+  kind: string;
+  actor: Actor;
+  correlationId: Ref;
+  payload: Record<string, unknown>;
+  evidence: 'qualified' | 'simulated';
+}
+
 export interface SqliteEventStore {
   appendEvents(
     graphId: Ref,
@@ -53,9 +63,12 @@ export interface SqliteEventStore {
     options?: SaveGraphOptions,
   ): { lastSeq: number; appended: number };
   loadEvents(graphId: Ref, afterSeq?: number): InteractionEvent[];
+  appendUniverseEvents(events: readonly UniverseJournalEvent[], expectedLastSeq?: number): { lastSeq: number; appended: number };
+  loadUniverseEvents(): UniverseJournalEvent[];
   loadGraph(graphId: Ref, options?: LoadGraphOptions): InteractionGraph | null;
   listGraphs(): readonly StoredGraphSummary[];
   attachRuntime(runtime: InteractionRuntime, options?: AttachRuntimeOptions): () => void;
+  transaction<T>(fn: () => T): T;
   close(): void;
 }
 
@@ -173,12 +186,26 @@ export function openEventStore(location: string): SqliteEventStore {
           PRAGMA user_version=1;
         `);
       });
-    } else if (version !== 1) {
+    } else if (version !== 1 && version !== 2) {
       throw new InferenceUIError(
         'INTEGRITY_ERROR',
         `Unsupported SQLite event store schema version ${version}`,
         { version },
       );
+    }
+    const migratedVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    if (migratedVersion === 1) {
+      runInTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE universe_events (
+            seq INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            checksum TEXT NOT NULL
+          ) STRICT;
+          PRAGMA user_version=2;
+        `);
+      });
     }
   } catch (err) {
     db.close();
@@ -222,11 +249,113 @@ export function openEventStore(location: string): SqliteEventStore {
   const selectCheckpointAtStmt = db.prepare(
     'SELECT graph_id, seq, checksum, created_at, payload FROM checkpoints WHERE graph_id = ? AND seq = ?',
   );
+  const insertUniverseEventStmt = db.prepare(
+    'INSERT INTO universe_events (seq, kind, payload, checksum) VALUES (?, ?, ?, ?)',
+  );
+  const selectUniverseEventsStmt = db.prepare(
+    'SELECT seq, kind, payload, checksum FROM universe_events ORDER BY seq ASC',
+  );
+  let transactionDepth = 0;
 
   function assertOpen(): void {
     if (closed) {
       throw new InferenceUIError('INTEGRITY_ERROR', 'SQLite event store is closed');
     }
+  }
+
+  function withTransaction<T>(fn: () => T): T {
+    assertOpen();
+    if (transactionDepth > 0) {
+      transactionDepth += 1;
+      try {
+        return fn();
+      } finally {
+        transactionDepth -= 1;
+      }
+    }
+    db.exec('BEGIN IMMEDIATE;');
+    transactionDepth = 1;
+    try {
+      const result = fn();
+      db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback errors after a failed statement.
+      }
+      throw err;
+    } finally {
+      transactionDepth = 0;
+    }
+  }
+
+  function appendUniverseEventsRaw(
+    events: readonly UniverseJournalEvent[],
+    expectedLastSeq?: number,
+  ): { lastSeq: number; appended: number } {
+    assertOpen();
+    if (!Array.isArray(events)) {
+      throw new InferenceUIError('VALIDATION_ERROR', 'universe events must be an array');
+    }
+    const currentLastSeq = Number(db.prepare('SELECT COALESCE(MAX(seq), 0) AS last_seq FROM universe_events').get()?.last_seq ?? 0);
+    if (expectedLastSeq !== undefined && expectedLastSeq !== currentLastSeq) {
+      throw new InferenceUIError('REVISION_CONFLICT', `SQLite universe conflict: expected lastSeq ${expectedLastSeq}, actual ${currentLastSeq}`);
+    }
+    let expectedSeq = currentLastSeq + 1;
+    for (const rawEvent of events) {
+      if (
+        !rawEvent || rawEvent.seq !== expectedSeq || typeof rawEvent.kind !== 'string' ||
+        !rawEvent.kind || typeof rawEvent.correlationId !== 'string' || !rawEvent.correlationId ||
+        !rawEvent.actor || typeof rawEvent.actor !== 'object' ||
+        !rawEvent.payload || typeof rawEvent.payload !== 'object' || Array.isArray(rawEvent.payload) ||
+        !['qualified', 'simulated'].includes(rawEvent.evidence)
+      ) {
+        throw new InferenceUIError('VALIDATION_ERROR', `Malformed universe event at seq ${expectedSeq}`);
+      }
+      const payload = canonicalJson(rawEvent);
+      if (Buffer.byteLength(payload, 'utf8') > MAX_PAYLOAD_BYTES) {
+        throw new InferenceUIError('VALIDATION_ERROR', `Universe event ${rawEvent.seq} exceeds 2 MiB limit`);
+      }
+      insertUniverseEventStmt.run(rawEvent.seq, rawEvent.kind, payload, sha256Hex(payload));
+      expectedSeq += 1;
+    }
+    return { lastSeq: expectedSeq - 1, appended: events.length };
+  }
+
+  function loadUniverseEventsRaw(): UniverseJournalEvent[] {
+    assertOpen();
+    const events: UniverseJournalEvent[] = [];
+    let expectedSeq = 1;
+    for (const row of selectUniverseEventsStmt.all()) {
+      if (
+        typeof row.seq !== 'number' || typeof row.kind !== 'string' ||
+        typeof row.payload !== 'string' || typeof row.checksum !== 'string' ||
+        row.seq !== expectedSeq || !SHA256_RE.test(row.checksum)
+      ) {
+        throw new InferenceUIError('INTEGRITY_ERROR', `Malformed universe event row at seq ${expectedSeq}`);
+      }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(row.payload);
+      } catch (err) {
+        throw new InferenceUIError('INTEGRITY_ERROR', `Corrupt universe event JSON at seq ${expectedSeq}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (
+        !raw || typeof raw !== 'object' || Array.isArray(raw) ||
+        sha256Hex(canonicalJson(raw)) !== row.checksum
+      ) {
+        throw new InferenceUIError('INTEGRITY_ERROR', `Universe event checksum mismatch at seq ${expectedSeq}`);
+      }
+      const event = raw as UniverseJournalEvent;
+      if (event.seq !== expectedSeq || event.kind !== row.kind) {
+        throw new InferenceUIError('INTEGRITY_ERROR', `Universe event payload mismatch at seq ${expectedSeq}`);
+      }
+      events.push(event);
+      expectedSeq += 1;
+    }
+    return events;
   }
 
   function appendEventsRaw(
@@ -349,7 +478,7 @@ export function openEventStore(location: string): SqliteEventStore {
     options?: AppendEventsOptions,
   ): { lastSeq: number; appended: number } {
     assertOpen();
-    return runInTransaction(db, () => appendEventsRaw(graphId, events, options));
+    return withTransaction(() => appendEventsRaw(graphId, events, options));
   }
 
   return {
@@ -362,7 +491,7 @@ export function openEventStore(location: string): SqliteEventStore {
       const serialized = serializeGraph(graph);
       const stateChecksum = sha256Hex(canonicalJson(graph));
 
-      return runInTransaction(db, () => {
+      return withTransaction(() => {
         const existingRow = selectGraphStmt.get(graph.id);
         const storedLastSeq = existingRow ? Number(existingRow.last_seq) : 0;
 
@@ -466,6 +595,14 @@ export function openEventStore(location: string): SqliteEventStore {
       return events;
     },
 
+    appendUniverseEvents(events, expectedLastSeq) {
+      return withTransaction(() => appendUniverseEventsRaw(events, expectedLastSeq));
+    },
+
+    loadUniverseEvents() {
+      return loadUniverseEventsRaw();
+    },
+
     loadGraph(graphId, options) {
       assertOpen();
       assertNonEmptyString(graphId, 'graphId');
@@ -552,7 +689,7 @@ export function openEventStore(location: string): SqliteEventStore {
           checkpointEvery > 0 && event.seq % checkpointEvery === 0;
         const stateChecksum = sha256Hex(canonicalJson(graph));
 
-        runInTransaction(db, () => {
+        withTransaction(() => {
           appendEventsRaw(graph.id, [event], {
             expectedLastSeq: event.seq - 1,
             title: graph.title,
@@ -570,6 +707,10 @@ export function openEventStore(location: string): SqliteEventStore {
           }
         });
       });
+    },
+
+    transaction<T>(fn: () => T): T {
+      return withTransaction(fn);
     },
 
     close() {
