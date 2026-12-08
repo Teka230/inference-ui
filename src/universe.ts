@@ -128,7 +128,22 @@ export class AgentUniverse {
         const surface = workspace?.runtime.getGraph().surfaces[object.id];
         if (!surface || surface.revision !== object.revision) throw new InferenceUIError('INTEGRITY_ERROR', `Addressable surface "${object.id}" is missing or has a divergent revision in its graph`);
       }
-      if (object.type === 'conversation' && !workspace?.runtime.getGraph().branches[String(object.data.branchId)]) throw new InferenceUIError('INTEGRITY_ERROR', `Conversation "${object.id}" references a missing graph branch`);
+      if (object.type === 'branch') {
+        const branch = workspace?.runtime.getGraph().branches[object.id];
+        if (!branch || branch.revision !== object.revision) throw new InferenceUIError('INTEGRITY_ERROR', `Addressable branch "${object.id}" is missing or has a divergent revision in its graph`);
+      }
+      if (object.type === 'artifact') {
+        const artifact = workspace?.runtime.getGraph().artifacts[object.id];
+        if (!artifact || artifact.branchId !== object.authority.branchId) throw new InferenceUIError('INTEGRITY_ERROR', `Addressable artifact "${object.id}" is missing or belongs to another branch`);
+      }
+      if (object.type === 'conversation') {
+        const graph = workspace?.runtime.getGraph();
+        const branchId = String(object.data.branchId ?? '');
+        const turnIds = object.data.chatTurnNodeIds;
+        if (!graph?.branches[branchId] || !Array.isArray(turnIds) || turnIds.some((turnId) => graph.nodes[String(turnId)]?.kind !== 'chat_turn' || graph.nodes[String(turnId)]?.branchId !== branchId)) {
+          throw new InferenceUIError('INTEGRITY_ERROR', `Conversation "${object.id}" does not match the chat turns of its branch`);
+        }
+      }
       if (object.type === 'selection' && this.#objects.get(String(object.data.parentSurfaceId))?.type !== 'surface') throw new InferenceUIError('INTEGRITY_ERROR', `Selection "${object.id}" references a missing parent surface`);
       if (object.type === 'window' && !['canvas', 'surface'].includes(this.#objects.get(String(object.data.targetId))?.type ?? '')) throw new InferenceUIError('INTEGRITY_ERROR', `Window "${object.id}" references a missing logical viewport target`);
       for (const grantId of object.authority.grantIds) {
@@ -165,9 +180,76 @@ export class AgentUniverse {
   #appendJournal(event: UniverseJournalEvent): void { this.#store?.appendUniverseEvents([event], event.seq - 1); this.#journal.push(event); }
   #atomic<T>(fn: () => T): T { return this.#store ? this.#store.transaction(fn) : fn(); }
   #attachRuntime(runtime: InteractionRuntime): void {
-    const follow = (event: InteractionEvent, graph: InteractionGraph) => this.#followGraphSurface(event, graph);
+    const follow = (event: InteractionEvent, graph: InteractionGraph) => this.#followGraphEvent(event, graph);
     if (this.#store) this.#store.attachRuntime(runtime, { afterAppend: follow });
     else runtime.subscribe(follow);
+  }
+  #followGraphEvent(event: InteractionEvent, graph: InteractionGraph): void {
+    this.#followGraphSurface(event, graph);
+    const workspace = [...this.#workspaces.values()].find((item) => item.graphId === graph.id);
+    if (!workspace) return;
+    const branchIds = new Set<Ref>();
+    if (event.kind === 'branch_created' || event.kind === 'branch_status_changed' || event.kind === 'interaction_recorded' || event.kind === 'surface_created' || event.kind === 'surface_mutated' || event.kind === 'artifact_attached' || event.kind === 'inference_run_registered') branchIds.add(event.branchId);
+    if (event.kind === 'branch_converged') branchIds.add(event.targetBranchId);
+    for (const branchId of branchIds) {
+      const branch = graph.branches[branchId];
+      if (branch) this.#syncBranch(workspace.id, branch);
+    }
+    for (const object of [...this.#objects.values()]) {
+      if (object.type !== 'branch' || object.authority.workspaceId !== workspace.id || branchIds.has(object.id)) continue;
+      const branch = graph.branches[object.id];
+      if (branch && (branch.revision !== object.revision || branch.name !== object.data.name || branch.status !== object.data.status)) this.#syncBranch(workspace.id, branch);
+    }
+    this.#syncConversation(event, graph, workspace.id);
+    this.#syncArtifact(event, graph, workspace.id);
+  }
+  #syncBranch(workspaceId: Ref, branch: Branch): void {
+    const existing = this.#objects.get(branch.id);
+    if (existing && existing.type !== 'branch') throw new InferenceUIError('INTEGRITY_ERROR', `Graph branch "${branch.id}" collides with a ${existing.type}.`);
+    if (existing && existing.revision === branch.revision && existing.data.name === branch.name && existing.data.status === branch.status) return;
+    this.#put({
+      id: branch.id,
+      type: 'branch',
+      revision: branch.revision,
+      provenance: branch.provenance,
+      authority: { workspaceId, grantIds: existing?.authority.grantIds ?? [] },
+      data: { name: branch.name, status: branch.status },
+    });
+  }
+  #syncConversation(event: InteractionEvent, graph: InteractionGraph, workspaceId: Ref): void {
+    if (event.kind !== 'interaction_recorded' || event.payload.kind !== 'chat_turn') return;
+    const branch = graph.branches[event.branchId];
+    if (!branch) return;
+    const id = `conversation:${event.branchId}`;
+    const existing = this.#objects.get(id);
+    if (existing && existing.type !== 'conversation') throw new InferenceUIError('INTEGRITY_ERROR', `Conversation "${id}" collides with a ${existing.type}.`);
+    const chatTurnNodeIds = Object.values(graph.nodes).filter((node) => node.branchId === event.branchId && node.kind === 'chat_turn').map((node) => node.id);
+    const currentIds = Array.isArray(existing?.data.chatTurnNodeIds) ? existing.data.chatTurnNodeIds : [];
+    if (existing && existing.revision === branch.revision && currentIds.length === chatTurnNodeIds.length && currentIds.every((turnId, index) => turnId === chatTurnNodeIds[index])) return;
+    this.#put({
+      id,
+      type: 'conversation',
+      revision: branch.revision,
+      provenance: branch.provenance,
+      authority: { workspaceId, branchId: event.branchId, grantIds: existing?.authority.grantIds ?? [] },
+      data: { branchId: event.branchId, chatTurnNodeIds },
+    });
+  }
+  #syncArtifact(event: InteractionEvent, graph: InteractionGraph, workspaceId: Ref): void {
+    if (event.kind !== 'artifact_attached') return;
+    const artifact = graph.artifacts[event.artifactId];
+    if (!artifact) return;
+    const existing = this.#objects.get(artifact.id);
+    if (existing && existing.type !== 'artifact') throw new InferenceUIError('INTEGRITY_ERROR', `Graph artifact "${artifact.id}" collides with a ${existing.type}.`);
+    if (existing) return;
+    this.#put({
+      id: artifact.id,
+      type: 'artifact',
+      revision: 1,
+      provenance: artifact.provenance,
+      authority: { workspaceId, branchId: artifact.branchId, grantIds: [] },
+      data: { artifactId: artifact.id, title: artifact.title },
+    });
   }
   #followGraphSurface(event: InteractionEvent, graph: InteractionGraph): void {
     if (event.kind !== 'surface_created' && event.kind !== 'surface_mutated') return;
@@ -315,8 +397,12 @@ export class AgentUniverse {
     const workspace: UniverseWorkspace = { id, runtime, graphId: runtime.getGraph().id, canvases: new Set() }; this.#workspaces.set(id, workspace);
     this.#attachRuntime(runtime);
     const env: SteeringEnvelope = { actor: input.actor ?? { kind: 'user', id: 'human' }, targetId: id, intent: 'create', action: 'create', correlationId: this.#idFor('corr') };
-    this.#put({ id, type: 'workspace', revision: 1, provenance: runtime.getGraph().branches[runtime.getGraph().defaultBranchId].provenance, authority: { workspaceId: id, grantIds: [] }, data: { graphId: workspace.graphId, title: input.title } });
-    this.#record('workspace_created', env, { id, graphId: workspace.graphId }); return { id, graphId: workspace.graphId };
+    const graph = runtime.getGraph();
+    this.#put({ id, type: 'workspace', revision: 1, provenance: graph.branches[graph.defaultBranchId].provenance, authority: { workspaceId: id, grantIds: [] }, data: { graphId: workspace.graphId, title: input.title } });
+    this.#record('workspace_created', env, { id, graphId: workspace.graphId });
+    const rootBranch = graph.branches[graph.defaultBranchId];
+    if (rootBranch) this.#syncBranch(id, rootBranch);
+    return { id, graphId: workspace.graphId };
     });
   }
   grant(input: Omit<AgentGrant, 'id' | 'issuedBy'> & { id?: Ref; grantedBy: Actor }): AgentGrant {

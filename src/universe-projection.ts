@@ -7,6 +7,7 @@ export interface UniverseObjectProjection {
   branchId: string | null;
   revision: number;
   removed: boolean;
+  label: string | null;
   surfaceOrder: readonly string[] | null;
 }
 
@@ -62,6 +63,12 @@ function byId<T extends { id: string }>(left: T, right: T): number {
   return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
+function objectLabel(object: AddressableObject): string | null {
+  if (typeof object.data.name === 'string' && object.data.name.trim()) return object.data.name;
+  if (typeof object.data.title === 'string' && object.data.title.trim()) return object.data.title;
+  return null;
+}
+
 function canvasOrder(object: AddressableObject): readonly string[] | null {
   if (object.type !== 'canvas' || !Array.isArray(object.data.surfaceIds)) return null;
   if (object.data.surfaceIds.some((id) => typeof id !== 'string')) return null;
@@ -78,6 +85,7 @@ export function projectUniverse(universe: AgentUniverse): UniverseProjection {
     branchId: object.authority.branchId ?? null,
     revision: object.revision,
     removed: removed.has(object.id),
+    label: objectLabel(object),
     surfaceOrder: canvasOrder(object),
   })).sort(byId);
   const workspaces = [...universe.objects.values()]

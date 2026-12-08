@@ -610,7 +610,8 @@ function renderUniverse() {
   panel.hidden = false;
   const objectLine = (object) => {
     const order = object.surfaceOrder && object.surfaceOrder.length ? ` · order ${object.surfaceOrder.join(', ')}` : '';
-    return `${object.type} ${object.id} · rev ${object.revision}${object.branchId ? ` · ${object.branchId}` : ''}${order}`;
+    const label = object.label ? `${object.label} · ` : '';
+    return `${object.type} ${label}${object.id} · rev ${object.revision}${object.branchId ? ` · ${object.branchId}` : ''}${order}`;
   };
   const sections = [
     ['Workspaces', universe.workspaces.map((item) => `${item.title} · ${item.id} · ${item.graphId} · rev ${item.revision}`)],
