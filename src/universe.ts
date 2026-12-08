@@ -31,6 +31,9 @@ export interface ContextualSteering {
 export interface SteeringActionProposal { id: Ref; steeringId: Ref; targetId: Ref; action: UniverseAction; payload: Record<string, unknown>; status: 'pending' | 'rejected'; }
 export interface UniverseWorkspace { id: Ref; runtime: InteractionRuntime; graphId: Ref; canvases: Set<Ref>; }
 export type WorkspaceReference = Pick<UniverseWorkspace, 'id' | 'graphId'>;
+export interface UniverseLink { id: Ref; workspaceId: Ref; fromId: Ref; toId: Ref; type: string; revision: number; provenance: unknown; }
+export interface UniverseSubscription { id: Ref; workspaceId: Ref; actorId: Ref; objectId: Ref; correlationId: Ref; }
+export interface UniverseLocalProposal { id: Ref; actorId: Ref; action: 'compose' | 'subscribe'; objectId: Ref; expectedRevision: number; correlationId: Ref; payload: Record<string, unknown>; status: 'pending'; }
 
 function mergeRecord(base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
   const out = structuredClone(base);
@@ -60,6 +63,10 @@ export class AgentUniverse {
   readonly #proposals = new Map<Ref, AgentProposal>();
   readonly #steerings = new Map<Ref, ContextualSteering>();
   readonly #steeringProposals = new Map<Ref, SteeringActionProposal>();
+  readonly #links = new Map<Ref, UniverseLink>();
+  readonly #subscriptions = new Map<Ref, UniverseSubscription>();
+  readonly #localProposals = new Map<Ref, UniverseLocalProposal>();
+  readonly #removed = new Set<Ref>();
   readonly #journal: UniverseJournalEvent[] = [];
   readonly #listeners = new Map<Ref, Set<(object: AddressableObject) => void>>();
   readonly #store?: SqliteEventStore;
@@ -69,6 +76,10 @@ export class AgentUniverse {
   get proposals(): ReadonlyMap<Ref, AgentProposal> { return new Map([...this.#proposals].map(([id, value]) => [id, structuredClone(value)])); }
   get steerings(): ReadonlyMap<Ref, ContextualSteering> { return new Map([...this.#steerings].map(([id, value]) => [id, structuredClone(value)])); }
   get steeringProposals(): ReadonlyMap<Ref, SteeringActionProposal> { return new Map([...this.#steeringProposals].map(([id, value]) => [id, structuredClone(value)])); }
+  get links(): ReadonlyMap<Ref, UniverseLink> { return new Map([...this.#links].map(([id, value]) => [id, structuredClone(value)])); }
+  get subscriptions(): ReadonlyMap<Ref, UniverseSubscription> { return new Map([...this.#subscriptions].map(([id, value]) => [id, structuredClone(value)])); }
+  get localProposals(): ReadonlyMap<Ref, UniverseLocalProposal> { return new Map([...this.#localProposals].map(([id, value]) => [id, structuredClone(value)])); }
+  get removedObjects(): ReadonlySet<Ref> { return new Set(this.#removed); }
   get journal(): ReadonlyArray<{ seq: number; kind: string; actor: Actor; correlationId: Ref; payload: Record<string, unknown>; evidence: 'qualified' | 'simulated' }> { return structuredClone(this.#journal); }
   static restore(store: SqliteEventStore): AgentUniverse {
     const universe = new AgentUniverse({ store });
@@ -79,9 +90,13 @@ export class AgentUniverse {
     for (const [id, proposal] of replayed.proposals) universe.#proposals.set(id, structuredClone(proposal));
     for (const [id, steering] of replayed.steerings) universe.#steerings.set(id, structuredClone(steering));
     for (const [id, proposal] of replayed.steeringProposals) universe.#steeringProposals.set(id, structuredClone(proposal));
+    for (const [id, link] of replayed.links) universe.#links.set(id, structuredClone(link));
+    for (const [id, subscription] of replayed.subscriptions) universe.#subscriptions.set(id, structuredClone(subscription));
+    for (const [id, proposal] of replayed.localProposals) universe.#localProposals.set(id, structuredClone(proposal));
+    for (const id of replayed.removed) universe.#removed.add(id);
     const generatedIds = [
       ...universe.#objects.keys(), ...universe.#grants.keys(), ...universe.#proposals.keys(), ...universe.#steerings.keys(), ...universe.#steeringProposals.keys(),
-      ...universe.#journal.map(event => event.correlationId),
+      ...universe.#journal.map(event => event.correlationId), ...universe.#links.keys(), ...universe.#subscriptions.keys(), ...universe.#localProposals.keys(),
     ];
     universe.#id = generatedIds.reduce((max, id) => Math.max(max, Number(/-(\d+)$/.exec(id)?.[1] ?? 0)), 0);
 
@@ -155,14 +170,21 @@ export class AgentUniverse {
   }
   #put(object: AddressableObject): AddressableObject { this.#appendJournal({ seq: this.#journal.length + 1, kind: 'addressable_upsert', actor: { kind: 'runtime', id: 'agent-universe' }, correlationId: this.#idFor('corr'), payload: { object: structuredClone(object) }, evidence: 'qualified' }); this.#objects.set(object.id, structuredClone(object)); for (const f of this.#listeners.get(object.id) ?? []) f(structuredClone(object)); return structuredClone(object); }
   #require(id: Ref): AddressableObject { const o = this.#objects.get(id); if (!o) throw new InferenceUIError('INVALID_REFERENCE', `Unknown addressable object "${id}"`, { id }); return o; }
+  #activeObject(id: Ref): AddressableObject { const object = this.#require(id); if (this.#removed.has(id)) throw new InferenceUIError('INVALID_REFERENCE', `Addressable object "${id}" has been removed`, { id }); return object; }
   #authorize(env: SteeringEnvelope, object: AddressableObject, sensitive = false): boolean {
     if (env.actor.kind !== 'agent') return true;
     const grants = [...this.#grants.values()].filter(g => !g.revoked && g.actorId === env.actor.id && g.objectId === object.id && g.actions.includes(env.action));
-    const grant = grants.find(g => !sensitive || g.issuedBy === 'user');
-    if (!grant) return false;
-    if (grant.mode === 'manual') return false;
-    if (grant.mode === 'shared' && !['modify', 'observe', 'inspect', 'invoke', 'subscribe'].includes(env.action)) return false;
-    return true;
+    return grants.some(grant =>
+      (!sensitive || grant.issuedBy === 'user') &&
+      grant.mode !== 'manual' &&
+      (grant.mode !== 'shared' || ['modify', 'observe', 'inspect', 'invoke', 'compose', 'subscribe'].includes(env.action)),
+    );
+  }
+  #matchingGrants(env: SteeringEnvelope, object: AddressableObject): AgentGrant[] { return [...this.#grants.values()].filter(grant => !grant.revoked && grant.actorId === env.actor.id && grant.objectId === object.id && grant.actions.includes(env.action)); }
+  #proposeManual(env: SteeringEnvelope, object: AddressableObject, payload: Record<string, unknown>): UniverseResult<UniverseLocalProposal> {
+    const proposal: UniverseLocalProposal = { id: this.#idFor('local-proposal'), actorId: env.actor.id, action: env.action as 'compose' | 'subscribe', objectId: object.id, expectedRevision: object.revision, correlationId: env.correlationId, payload: structuredClone(payload), status: 'pending' };
+    this.#record('local_effect_proposed', env, { proposal }); this.#localProposals.set(proposal.id, structuredClone(proposal));
+    return { status: 'proposed', evidence: 'qualified', value: structuredClone(proposal) };
   }
   openSteering(input: { id?: Ref; actor: Actor; actorId: Ref; targetId: Ref; expectedRevision: number; intent: ContextualSteeringIntent; mode: AutonomyMode; contextRefs?: readonly Ref[]; correlationId: Ref; grantId: Ref }): UniverseResult<ContextualSteering> {
     return this.#atomic(() => {
@@ -201,9 +223,9 @@ export class AgentUniverse {
         return { status: 'proposed', evidence: 'qualified', value: structuredClone(proposal) };
       }
       if (!grant.actions.includes('modify')) return this.#reject(env, 'AUTHORITY_DENIED', 'The grant does not permit modify.');
-      const selection = this.#require(steering.targetId);
+      const selection = this.#activeObject(steering.targetId);
       if (selection.type !== 'selection') return this.#reject(env, 'INVALID_TARGET', 'The supported contextual modification target is a selection.');
-      const surfaceId = String(selection.data.parentSurfaceId); const surfaceObject = this.#require(surfaceId); const workspace = this.#workspaces.get(surfaceObject.authority.workspaceId)!; const branchId = String(surfaceObject.authority.branchId); const surface = workspace.runtime.getGraph().surfaces[surfaceId];
+      const surfaceId = String(selection.data.parentSurfaceId); const surfaceObject = this.#activeObject(surfaceId); const workspace = this.#workspaces.get(surfaceObject.authority.workspaceId)!; const branchId = String(surfaceObject.authority.branchId); const surface = workspace.runtime.getGraph().surfaces[surfaceId];
       if (input.expectedSurfaceRevision !== surface.revision) return this.#reject(env, 'STALE_SURFACE_UPDATE', 'Selected surface revision is stale.');
       const changed = workspace.runtime.mutateSurface({ branchId, surfaceId, expectedSurfaceRevision: input.expectedSurfaceRevision, statePatch: patchSelection(surface.state, selection.data.selector as { kind: 'pointer' | 'slot'; value: string }, input.patch), actor: input.actor });
       this.#put({ ...surfaceObject, revision: changed.revision, provenance: changed.provenance });
@@ -291,7 +313,7 @@ export class AgentUniverse {
   }
   steer<T = unknown>(env: SteeringEnvelope, operation: (object: AddressableObject) => UniverseResult<T>): UniverseResult<T> {
     return this.#atomic(() => {
-    const object = this.#require(env.targetId);
+    const object = this.#activeObject(env.targetId);
     if (env.expectedRevision !== undefined && env.expectedRevision !== object.revision) return this.#reject(env, 'REVISION_CONFLICT', 'Addressable object revision is stale.');
     if (!this.#authorize(env, object, env.action === 'remove' || env.action === 'connect' || env.constructionLevel === 'extension')) return this.#reject(env, 'AUTHORITY_DENIED', 'No effective grant permits this actor, object and action.');
     const result = operation(structuredClone(object)); this.#record(`steering_${env.action}`, env, { targetId: env.targetId, intent: env.intent, expectedRevision: env.expectedRevision, status: result.status, result: result.value ?? result.message }, result.evidence); return result;
@@ -303,7 +325,7 @@ export class AgentUniverse {
     return this.#put({ id, type: 'canvas', revision: 1, provenance: { graphId: w.graphId, actor }, authority: { workspaceId, grantIds: [] }, data: { surfaceIds: [], windowIds: [] } });
   }
   createWindow(workspaceId: Ref, targetId: Ref, actor: Actor, id = this.#idFor('window')): AddressableObject {
-    const target = this.#require(targetId); if (target.authority.workspaceId !== workspaceId || !['canvas', 'surface'].includes(target.type)) throw new InferenceUIError('INVALID_REFERENCE', 'A logical window must target a canvas or surface in its workspace.');
+    const target = this.#activeObject(targetId); if (target.authority.workspaceId !== workspaceId || !['canvas', 'surface'].includes(target.type)) throw new InferenceUIError('INVALID_REFERENCE', 'A logical window must target a canvas or surface in its workspace.');
     return this.#put({ id, type: 'window', revision: 1, provenance: { source: target.provenance, actor }, authority: { workspaceId, ...(target.authority.branchId ? { branchId: target.authority.branchId } : {}), grantIds: [] }, data: { targetId, windowKind: 'logical-viewport' } });
   }
   addressConversation(workspaceId: Ref, branchId: Ref): AddressableObject {
@@ -347,7 +369,7 @@ export class AgentUniverse {
   }
   proposeExtension(workspaceId: Ref, targetId: Ref, manifest: { name: string; purpose: string; surfaces: readonly unknown[]; actions: readonly unknown[]; data: readonly unknown[]; invariants: readonly unknown[]; triggers: readonly unknown[] }, actor: Actor): UniverseResult<AgentProposal> {
     if (actor.kind !== 'agent') return { status: 'refused', evidence: 'qualified', code: 'AGENT_PROPOSAL_REQUIRED', message: 'Extension proposals are submitted by an agent and reviewed by a human.' };
-    this.#require(targetId); const id = this.#idFor('proposal'); const proposal: AgentProposal = { id, kind: 'extension', targetId, payload: { workspaceId, manifest: structuredClone(manifest) }, status: 'pending', evidence: 'simulated' };
+    this.#activeObject(targetId); const id = this.#idFor('proposal'); const proposal: AgentProposal = { id, kind: 'extension', targetId, payload: { workspaceId, manifest: structuredClone(manifest) }, status: 'pending', evidence: 'simulated' };
     const env: SteeringEnvelope = { actor, targetId, intent: 'propose extension', action: 'create', constructionLevel: 'extension', correlationId: this.#idFor('corr') }; this.#record('agent_proposed_extension', env, proposal as unknown as Record<string, unknown>, 'simulated'); this.#proposals.set(id, proposal); return { status: 'proposed', evidence: 'simulated', value: structuredClone(proposal) };
   }
   decideProposal(proposalId: Ref, actor: Actor, approve: boolean): UniverseResult<AgentProposal | AddressableObject> {
@@ -359,11 +381,11 @@ export class AgentUniverse {
     });
   }
   selectSurface(surfaceId: Ref, selector: { kind: 'pointer' | 'slot'; value: string }, actor: Actor, id = this.#idFor('selection')): AddressableObject {
-    const surface = this.#require(surfaceId); if (surface.type !== 'surface') throw new InferenceUIError('INVALID_REFERENCE', 'Selection parent must be a surface');
+    const surface = this.#activeObject(surfaceId); if (surface.type !== 'surface') throw new InferenceUIError('INVALID_REFERENCE', 'Selection parent must be a surface');
     return this.#put({ id, type: 'selection', revision: 1, provenance: surface.provenance, authority: { ...surface.authority }, data: { parentSurfaceId: surfaceId, selector, surfaceRevision: surface.revision, actor: structuredClone(actor) } });
   }
   modifySelection(selectionId: Ref, input: { actor: Actor; expectedRevision: number; expectedSurfaceRevision: number; patch: Record<string, unknown>; intent: SteeringIntent; correlationId?: Ref }): UniverseResult {
-    const selection = this.#require(selectionId); const parentId = String(selection.data.parentSurfaceId); const surfaceObj = this.#require(parentId); const w = this.#workspaces.get(surfaceObj.authority.workspaceId)!; const branchId = String(surfaceObj.authority.branchId); const surface = w.runtime.getGraph().surfaces[parentId];
+    const selection = this.#activeObject(selectionId); const parentId = String(selection.data.parentSurfaceId); const surfaceObj = this.#activeObject(parentId); const w = this.#workspaces.get(surfaceObj.authority.workspaceId)!; const branchId = String(surfaceObj.authority.branchId); const surface = w.runtime.getGraph().surfaces[parentId];
     const env: SteeringEnvelope = { actor: input.actor, targetId: selectionId, intent: input.intent, action: 'modify', expectedRevision: input.expectedRevision, contextRefs: [parentId], correlationId: input.correlationId ?? this.#idFor('corr') };
     if (input.expectedSurfaceRevision !== surface.revision) return this.#reject(env, 'STALE_SURFACE_UPDATE', 'Selected surface revision is stale.');
     return this.steer(env, () => { const changed = w.runtime.mutateSurface({ branchId, surfaceId: parentId, expectedSurfaceRevision: input.expectedSurfaceRevision, statePatch: patchSelection(surface.state, selection.data.selector as { kind: 'pointer' | 'slot'; value: string }, input.patch), actor: input.actor });
@@ -374,11 +396,73 @@ export class AgentUniverse {
   observe(id: Ref, actor: Actor): UniverseResult<AddressableObject> { const env: SteeringEnvelope = { actor, targetId: id, intent: 'observe', action: 'observe', correlationId: this.#idFor('corr') }; return this.steer(env, o => ({ status: 'observed', evidence: 'qualified', value: o })); }
   inspect(id: Ref, actor: Actor): UniverseResult { const o = this.#require(id); const w = this.#workspaces.get(o.authority.workspaceId); const trace = o.type === 'surface' && w ? w.runtime.traceProvenance({ kind: 'surface', id }) : o.provenance; return { status: 'observed', evidence: 'qualified', value: { id: o.id, type: o.type, revision: o.revision, provenance: trace, grant: structuredClone(o.authority) } }; }
   requestDeclared(env: SteeringEnvelope): UniverseResult { const map: Partial<Record<UniverseAction, string>> = { connect: 'No live data source or connector is implemented.', compose: 'No layout engine is implemented.', remove: 'Removal requires a human decision.', invoke: 'No real tool or network invocation is implemented.', subscribe: 'Only in-process object listeners are available; persistent subscriptions are not implemented.', checkpoint: 'Checkpoint decision flow is declared but not implemented.' }; return this.#reject(env, 'DECLARED_ONLY', map[env.action] ?? 'Action is declared only.'); }
-  subscribe(id: Ref, listener: (object: AddressableObject) => void): () => void { this.#require(id); const set = this.#listeners.get(id) ?? new Set(); set.add(listener); this.#listeners.set(id, set); return () => set.delete(listener); }
+  connect(input: { actor: Actor; fromId: Ref; toId: Ref; type: string; expectedFromRevision: number; expectedToRevision: number; id?: Ref; correlationId?: Ref }): UniverseResult<UniverseLink> {
+    return this.#atomic(() => {
+      const from = this.#objects.get(input.fromId); const to = this.#objects.get(input.toId);
+      const env: SteeringEnvelope = { actor: input.actor, targetId: input.fromId, intent: `connect ${input.toId}`, action: 'connect', expectedRevision: input.expectedFromRevision, correlationId: input.correlationId ?? this.#idFor('corr') };
+      if (!from || !to || this.#removed.has(input.fromId) || this.#removed.has(input.toId)) return this.#reject(env, 'INVALID_REFERENCE', 'Both link endpoints must be active addressable objects.');
+      if (from.authority.workspaceId !== to.authority.workspaceId) return this.#reject(env, 'INVALID_REFERENCE', 'Link endpoints must belong to the same workspace.');
+      if (!input.type.trim()) return this.#reject(env, 'VALIDATION_ERROR', 'Link type is required.');
+      if (from.revision !== input.expectedFromRevision || to.revision !== input.expectedToRevision) return this.#reject(env, 'REVISION_CONFLICT', 'A link endpoint revision is stale.');
+      if (input.actor.kind !== 'user') return this.#reject(env, 'HUMAN_DECISION_REQUIRED', 'Connect remains sensitive and requires a distinct human authorization.');
+      const id = input.id ?? this.#idFor('link'); if (this.#links.has(id)) return this.#reject(env, 'DUPLICATE_ID', `Link "${id}" already exists.`);
+      const link: UniverseLink = { id, workspaceId: from.authority.workspaceId, fromId: from.id, toId: to.id, type: input.type, revision: 1, provenance: { actor: structuredClone(input.actor), correlationId: env.correlationId } };
+      this.#record('local_link_connected', env, { link }); this.#links.set(id, structuredClone(link)); return { status: 'applied', evidence: 'qualified', value: structuredClone(link) };
+    });
+  }
+  compose(input: { actor: Actor; canvasId: Ref; surfaceIds: readonly Ref[]; expectedRevision: number; correlationId?: Ref }): UniverseResult<AddressableObject | UniverseLocalProposal> {
+    return this.#atomic(() => {
+      const canvas = this.#objects.get(input.canvasId); const env: SteeringEnvelope = { actor: input.actor, targetId: input.canvasId, intent: 'compose surfaces', action: 'compose', expectedRevision: input.expectedRevision, correlationId: input.correlationId ?? this.#idFor('corr') };
+      if (!canvas || canvas.type !== 'canvas' || this.#removed.has(input.canvasId)) return this.#reject(env, 'INVALID_REFERENCE', 'Compose target must be an active canvas.');
+      if (canvas.revision !== input.expectedRevision) return this.#reject(env, 'REVISION_CONFLICT', 'Canvas revision is stale.');
+      if (new Set(input.surfaceIds).size !== input.surfaceIds.length) return this.#reject(env, 'VALIDATION_ERROR', 'Canvas surface order cannot contain duplicates.');
+      for (const id of input.surfaceIds) { const surface = this.#objects.get(id); if (!surface || surface.type !== 'surface' || this.#removed.has(id) || surface.authority.workspaceId !== canvas.authority.workspaceId) return this.#reject(env, 'INVALID_REFERENCE', 'Every composed surface must be active and belong to the canvas workspace.'); }
+      if (input.actor.kind === 'agent') {
+        const grants = this.#matchingGrants(env, canvas);
+        if (!grants.length) return this.#reject(env, 'AUTHORITY_DENIED', 'No active grant permits this actor to compose the canvas.');
+        if (grants.every(grant => grant.mode === 'manual')) return this.#proposeManual(env, canvas, { surfaceIds: [...input.surfaceIds] });
+      }
+      if (!this.#authorize(env, canvas)) return this.#reject(env, 'AUTHORITY_DENIED', 'No active grant permits this actor to compose the canvas.');
+      const updated = { ...canvas, revision: canvas.revision + 1, data: { ...canvas.data, surfaceIds: [...input.surfaceIds] } };
+      this.#record('canvas_composed', env, { canvasId: canvas.id, expectedRevision: canvas.revision, surfaceIds: [...input.surfaceIds], object: updated }); this.#objects.set(canvas.id, structuredClone(updated));
+      for (const listener of this.#listeners.get(canvas.id) ?? []) listener(structuredClone(updated));
+      return { status: 'applied', evidence: 'qualified', value: structuredClone(updated) };
+    });
+  }
+  remove(input: { actor: Actor; objectId: Ref; expectedRevision: number; correlationId?: Ref }): UniverseResult<{ id: Ref; removed: true }> {
+    return this.#atomic(() => {
+      const object = this.#objects.get(input.objectId); const env: SteeringEnvelope = { actor: input.actor, targetId: input.objectId, intent: 'remove object', action: 'remove', expectedRevision: input.expectedRevision, correlationId: input.correlationId ?? this.#idFor('corr') };
+      if (!object || this.#removed.has(input.objectId)) return this.#reject(env, 'INVALID_REFERENCE', 'Object is absent or already removed.');
+      if (object.revision !== input.expectedRevision) return this.#reject(env, 'REVISION_CONFLICT', 'Object revision is stale.');
+      if (input.actor.kind !== 'user') return this.#reject(env, 'HUMAN_DECISION_REQUIRED', 'Remove is sensitive and requires a distinct human authorization.');
+      if (object.type === 'workspace') return this.#reject(env, 'VALIDATION_ERROR', 'A workspace cannot be removed by this local primitive.');
+      this.#record('object_removed', env, { objectId: object.id, expectedRevision: object.revision, workspaceId: object.authority.workspaceId }); this.#removed.add(object.id);
+      for (const listener of this.#listeners.get(object.id) ?? []) listener(structuredClone(object));
+      return { status: 'applied', evidence: 'qualified', value: { id: object.id, removed: true } };
+    });
+  }
+  subscribeDurable(input: { actor: Actor; objectId: Ref; expectedRevision: number; correlationId: Ref; id?: Ref }): UniverseResult<UniverseSubscription | UniverseLocalProposal> {
+    return this.#atomic(() => {
+      const object = this.#objects.get(input.objectId); const env: SteeringEnvelope = { actor: input.actor, targetId: input.objectId, intent: 'subscribe', action: 'subscribe', correlationId: input.correlationId };
+      if (!object || this.#removed.has(input.objectId)) return this.#reject(env, 'INVALID_REFERENCE', 'Subscription target must be active.');
+      if (object.revision !== input.expectedRevision) return this.#reject(env, 'REVISION_CONFLICT', 'Subscription target revision is stale.');
+      if (input.actor.kind === 'agent') {
+        const grants = this.#matchingGrants(env, object);
+        if (!grants.length) return this.#reject(env, 'AUTHORITY_DENIED', 'No active grant permits this actor to subscribe to this object.');
+        if (grants.every(grant => grant.mode === 'manual')) return this.#proposeManual(env, object, { objectId: object.id });
+      }
+      if (!this.#authorize(env, object)) return this.#reject(env, 'AUTHORITY_DENIED', 'No active grant permits this actor to subscribe to this object.');
+      const id = input.id ?? this.#idFor('subscription'); if (this.#subscriptions.has(id)) return this.#reject(env, 'DUPLICATE_ID', `Subscription "${id}" already exists.`);
+      const subscription: UniverseSubscription = { id, workspaceId: object.authority.workspaceId, actorId: input.actor.id, objectId: object.id, correlationId: input.correlationId };
+      this.#record('subscription_created', env, { subscription }); this.#subscriptions.set(id, structuredClone(subscription));
+      return { status: 'applied', evidence: 'qualified', value: structuredClone(subscription) };
+    });
+  }
+  subscribe(id: Ref, listener: (object: AddressableObject) => void): () => void { this.#activeObject(id); const set = this.#listeners.get(id) ?? new Set(); set.add(listener); this.#listeners.set(id, set); return () => set.delete(listener); }
   getGraph(workspaceId: Ref): InteractionGraph { const w = this.#workspaces.get(workspaceId); if (!w) throw new InferenceUIError('INVALID_REFERENCE', `Unknown workspace "${workspaceId}"`); return w.runtime.getGraph(); }
   replay(workspaceId: Ref): InteractionGraph { const w = this.#workspaces.get(workspaceId); if (!w) throw new InferenceUIError('INVALID_REFERENCE', `Unknown workspace "${workspaceId}"`); return w.runtime.replay(); }
-  replayAddressables(): { objects: Map<Ref, AddressableObject>; grants: Map<Ref, AgentGrant>; proposals: Map<Ref, AgentProposal>; steerings: Map<Ref, ContextualSteering>; steeringProposals: Map<Ref, SteeringActionProposal> } {
-    const objects = new Map<Ref, AddressableObject>(); const grants = new Map<Ref, AgentGrant>(); const proposals = new Map<Ref, AgentProposal>(); const steerings = new Map<Ref, ContextualSteering>(); const steeringProposals = new Map<Ref, SteeringActionProposal>();
+  replayAddressables(): { objects: Map<Ref, AddressableObject>; grants: Map<Ref, AgentGrant>; proposals: Map<Ref, AgentProposal>; steerings: Map<Ref, ContextualSteering>; steeringProposals: Map<Ref, SteeringActionProposal>; links: Map<Ref, UniverseLink>; subscriptions: Map<Ref, UniverseSubscription>; localProposals: Map<Ref, UniverseLocalProposal>; removed: Set<Ref> } {
+    const objects = new Map<Ref, AddressableObject>(); const grants = new Map<Ref, AgentGrant>(); const proposals = new Map<Ref, AgentProposal>(); const steerings = new Map<Ref, ContextualSteering>(); const steeringProposals = new Map<Ref, SteeringActionProposal>(); const links = new Map<Ref, UniverseLink>(); const subscriptions = new Map<Ref, UniverseSubscription>(); const localProposals = new Map<Ref, UniverseLocalProposal>(); const removed = new Set<Ref>();
     for (const event of this.#journal) {
       if (event.kind === 'addressable_upsert') {
         const object = event.payload.object as AddressableObject;
@@ -433,8 +517,36 @@ export class AgentUniverse {
         if (!proposal || typeof proposal.id !== 'string' || steeringProposals.has(proposal.id) || !steerings.has(proposal.steeringId) || proposal.status !== 'pending') throw new InferenceUIError('INTEGRITY_ERROR', `Invalid steering action proposal at universe seq ${event.seq}`);
         steeringProposals.set(proposal.id, structuredClone(proposal));
       }
+      if (event.kind === 'local_link_connected') {
+        const link = event.payload.link as UniverseLink;
+        const from = objects.get(link?.fromId); const to = objects.get(link?.toId);
+        if (!link || typeof link.id !== 'string' || links.has(link.id) || !from || !to || removed.has(from.id) || removed.has(to.id) || from.authority.workspaceId !== to.authority.workspaceId || link.workspaceId !== from.authority.workspaceId || !Number.isSafeInteger(link.revision) || link.revision < 1 || typeof link.type !== 'string' || !link.type) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid local link at universe seq ${event.seq}`);
+        links.set(link.id, structuredClone(link));
+      }
+      if (event.kind === 'canvas_composed') {
+        const canvas = objects.get(String(event.payload.canvasId)); const updated = event.payload.object as AddressableObject;
+        const ids = event.payload.surfaceIds;
+        if (!canvas || canvas.type !== 'canvas' || removed.has(canvas.id) || canvas.revision !== event.payload.expectedRevision || !updated || updated.id !== canvas.id || updated.revision !== canvas.revision + 1 || !Array.isArray(ids) || new Set(ids).size !== ids.length || ids.some(id => { const surface = objects.get(String(id)); return !surface || surface.type !== 'surface' || removed.has(surface.id) || surface.authority.workspaceId !== canvas.authority.workspaceId; }) || !Array.isArray(updated.data?.surfaceIds) || updated.data.surfaceIds.length !== ids.length || updated.data.surfaceIds.some((id, index) => id !== ids[index])) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid canvas composition at universe seq ${event.seq}`);
+        objects.set(canvas.id, structuredClone(updated));
+      }
+      if (event.kind === 'object_removed') {
+        const object = objects.get(String(event.payload.objectId));
+        if (!object || removed.has(object.id) || object.type === 'workspace' || object.revision !== event.payload.expectedRevision || object.authority.workspaceId !== event.payload.workspaceId) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid object removal at universe seq ${event.seq}`);
+        removed.add(object.id);
+      }
+      if (event.kind === 'subscription_created') {
+        const subscription = event.payload.subscription as UniverseSubscription; const object = objects.get(subscription?.objectId);
+        if (!subscription || typeof subscription.id !== 'string' || subscriptions.has(subscription.id) || !object || removed.has(object.id) || subscription.workspaceId !== object.authority.workspaceId || typeof subscription.actorId !== 'string' || !subscription.actorId || typeof subscription.correlationId !== 'string' || !subscription.correlationId || subscription.correlationId !== event.correlationId) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid durable subscription at universe seq ${event.seq}`);
+        subscriptions.set(subscription.id, structuredClone(subscription));
+      }
+      if (event.kind === 'local_effect_proposed') {
+        const proposal = event.payload.proposal as UniverseLocalProposal; const object = objects.get(proposal?.objectId);
+        const hasManualGrant = [...grants.values()].some(grant => !grant.revoked && grant.actorId === proposal?.actorId && grant.objectId === proposal?.objectId && grant.actions.includes(proposal?.action) && grant.mode === 'manual');
+        if (!proposal || typeof proposal.id !== 'string' || localProposals.has(proposal.id) || !object || removed.has(object.id) || object.revision !== proposal.expectedRevision || !['compose', 'subscribe'].includes(proposal.action) || proposal.status !== 'pending' || event.actor.kind !== 'agent' || event.actor.id !== proposal.actorId || !hasManualGrant || proposal.correlationId !== event.correlationId || !proposal.payload || typeof proposal.payload !== 'object') throw new InferenceUIError('INTEGRITY_ERROR', `Invalid manual local effect proposal at universe seq ${event.seq}`);
+        localProposals.set(proposal.id, structuredClone(proposal));
+      }
     }
-    return { objects, grants, proposals, steerings, steeringProposals };
+    return { objects, grants, proposals, steerings, steeringProposals, links, subscriptions, localProposals, removed };
   }
   getArtifact(workspaceId: Ref, artifact: ArtifactReference): AddressableObject { return this.#put({ id: artifact.id, type: 'artifact', revision: 1, provenance: artifact.provenance, authority: { workspaceId, branchId: artifact.branchId, grantIds: [] }, data: { artifactId: artifact.id } }); }
 }
