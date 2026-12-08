@@ -12,7 +12,7 @@ const externalRoot = existsSync(resolve(testDir, '../../inference-connect'))
   : resolve(testDir, '../../../');
 const connectModule = await import(pathToFileURL(resolve(externalRoot, 'inference-connect/src/index.ts')).href);
 const { createConnectorRegistry, createExecutionManager, createOllamaConnector } = connectModule;
-import type { Activation, Binding, Invocation, UsagePolicy, UseContext } from '../../../inference-connect/src/contracts.ts';
+import type { Activation, Binding, Invocation, UsagePolicy, UseContext } from '../../inference-connect/src/index.ts';
 import {
   InteractionRuntime,
   canonicalJson,
