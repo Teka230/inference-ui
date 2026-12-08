@@ -1,18 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import {
-  createConnectorRegistry,
-  createExecutionManager,
-  createOllamaConnector,
-  type Activation,
-  type Binding,
-  type UsagePolicy,
-  type UseContext,
-} from '../../inference-connect/src/index.ts';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const externalRoot = existsSync(resolve(testDir, '../../inference-connect'))
+  ? resolve(testDir, '../../')
+  : resolve(testDir, '../../../');
+const connectModule = await import(pathToFileURL(resolve(externalRoot, 'inference-connect/src/index.ts')).href);
+const { createConnectorRegistry, createExecutionManager, createOllamaConnector } = connectModule;
+type Activation = any;
+type Binding = any;
+type UsagePolicy = any;
+type UseContext = any;
 import {
   InteractionRuntime,
   canonicalJson,
@@ -41,7 +44,7 @@ interface RegistryModule {
 }
 
 async function loadRegistryModule(): Promise<RegistryModule> {
-  const url = new URL('../../inference-registry/src/index.ts', import.meta.url).href;
+  const url = pathToFileURL(resolve(externalRoot, 'inference-registry/src/index.ts')).href;
   return (await import(url)) as unknown as RegistryModule;
 }
 

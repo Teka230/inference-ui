@@ -45,3 +45,11 @@ Une même `Branch` peut contenir `0..N` surfaces, `0..N` runs et `0..N` artefact
 | **INV-08** | Une interaction concurrente ne provoque pas de perte d'état | Contrôle de révision optimiste (OCC) sur `expectedGraphRevision`, `expectedBranchRevision`, `expectedSurfaceRevision` (`REVISION_CONFLICT`), commits atomiques multi-événements et isolation par `structuredClone` à chaque lecture/écriture. |
 | **INV-09** | Le replay ne déclenche pas de nouvelle exécution externe | `replayEvents()` est une fonction pure ; `InteractionRuntime.replay()` reconstruit l'état depuis `events` sans notifier les abonnés ni invoquer de port externe. |
 | **INV-10** | Une branche logique n'est pas nécessairement une session native du provider | `Branch.nativeSessionBinding` supporte `mode: 'none' | 'ephemeral' | 'attached'` ; les runs d'une même branche peuvent cibler différents connecteurs/modèles sans session native commune. |
+
+## 4. IUI-5C — Agent Universe et steering (additif)
+
+`AgentUniverse` adresse sans les recopier les objets du graphe existant. Les identifiants de `surface`, `branch` et `artifact` renvoient à leurs références canoniques; `workspace` possède un `InteractionRuntime`. `canvas` et `window` sont logiques, et `conversation` projette les nœuds `chat_turn` d'une branche.
+
+`SteeringEnvelope` porte `actor`, `targetId`, `intent`, `action`, `expectedRevision`, `contextRefs`, politique d'autorisation, `correlationId` et `constructionLevel` optionnel. Les grants sont limités à un acteur, objet, ensemble d'actions, périmètre et mode `manual | shared | autonomous`. Un acteur agent ne peut pas émettre de grant. Les sélections identifient un sélecteur déclaratif et la révision de surface observée; une mutation utilise les gardes OCC du runtime.
+
+Le journal d'adressage et les résultats de primitives séparent `simulated` des décisions `qualified`. `connect`, composition par moteur de layout, suppression effective, invocation externe, abonnement durable et checkpoint durable restent déclarés/refusés (`DECLARED_ONLY`). Le journal de l'univers et les grants ne sont pas encore restaurés par SQLite; INV-09 reste garanti pour le replay du graphe existant.

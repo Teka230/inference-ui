@@ -895,6 +895,11 @@ export class InteractionRuntime {
     return traceProvenance(this.state, target);
   }
 
+  /** Read-only snapshot for protocol adapters; the runtime retains ownership. */
+  getGraph(): InteractionGraph {
+    return structuredClone(this.state);
+  }
+
   serialize(): string {
     return serializeGraph(this.state);
   }

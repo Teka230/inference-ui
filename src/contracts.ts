@@ -506,7 +506,8 @@ export type InferenceUIErrorCode =
   | 'DUPLICATE_ID'
   | 'SEQUENCE_ERROR'
   | 'INTEGRITY_ERROR'
-  | 'CONTEXT_ISOLATION_VIOLATION';
+  | 'CONTEXT_ISOLATION_VIOLATION'
+  | 'AUTHORITY_DENIED';
 
 export class InferenceUIError extends Error {
   readonly code: InferenceUIErrorCode;

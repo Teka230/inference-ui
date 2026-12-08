@@ -11,3 +11,7 @@ Conformément au cadrage IUI-1, aucun de ces projets n'est forké ni ajouté com
 | **AG-UI** | `ag-ui-protocol/ag-ui` (CopilotKit) | MIT | Modèle événementiel typé Agent ↔ Frontend : séparation cycle de vie d'exécution (`RUN_STARTED`/`RUN_FINISHED`), streaming incrémental, interruptions HITL et patches d'état. | Protocole filaire orienté transport web (SSE/WS) et couplé aux conventions CopilotKit ; Inference UI garde ses propres contrats neutres (`InteractionEvent`) compatibles avec Inference Connect. |
 | **MCP Apps** | `modelcontextprotocol/ext-apps` (`io.modelcontextprotocol/ui`) | MIT | Convention de surfaces adressables exposables dans des hôtes MCP (`ui://` et dialogue hôte-vue) pour les phases futures (IUI-2+). | Serveur MCP et rendu iframe sandboxé explicitement hors périmètre IUI-1. |
 | **React Flow** | `xyflow` | MIT (cœur) / Open-core Pro | Projection visuelle future en lecture/interaction sur un DAG (`nodes` + `edges`) dérivée d'`InteractionGraph`. | Dépendance React/DOM exclue du cœur headless ; le graphe reste strictement indépendant de sa projection visuelle. |
+
+## Positionnement IUI-5C
+
+MCP expose des capacités à l'agent; A2UI décrit une interface déclarative; AG-UI transporte des échanges agent-interface. Inference UI adresse l'environnement partagé et définit comment humain et agents l'observent et le modifient selon des grants. Ces protocoles restent complémentaires; aucun n'est une dépendance d'exécution ou une autorité ajoutée dans ce dépôt.
