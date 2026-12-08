@@ -12,10 +12,7 @@ const externalRoot = existsSync(resolve(testDir, '../../inference-connect'))
   : resolve(testDir, '../../../');
 const connectModule = await import(pathToFileURL(resolve(externalRoot, 'inference-connect/src/index.ts')).href);
 const { createConnectorRegistry, createExecutionManager, createOllamaConnector } = connectModule;
-type Activation = any;
-type Binding = any;
-type UsagePolicy = any;
-type UseContext = any;
+import type { Activation, Binding, Invocation, UsagePolicy, UseContext } from '../../../inference-connect/src/contracts.ts';
 import {
   InteractionRuntime,
   canonicalJson,
@@ -256,7 +253,7 @@ test('3-brick vertical slice: Inference UI + real Inference Registry + real Infe
       purpose: 'model-inference',
     };
 
-    const executionManager = createExecutionManager(connectorRegistry, async (req) => {
+    const executionManager = createExecutionManager(connectorRegistry, async (req: Invocation) => {
       const policy: UsagePolicy = {
         schemaVersion: 'usage-policy/v1',
         id: 'pol-local-ollama',

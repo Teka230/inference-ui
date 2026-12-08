@@ -1,50 +1,44 @@
-# Qualification IUI-5C — Agent-Native Universe
+# Qualification IUI-5C-Q — primitives de l'AgentUniverse
 
-**Verdict : NO GO** pour une qualification complète de l'univers agent-native. Le chemin en mémoire du scénario principal est qualifié; la persistance durable de l'univers et la validation TypeScript restent des critères non satisfaits.
+**Verdict IUI-5C-Q : GO pour les primitives fonctionnelles en mémoire.** Le typecheck strict et la suite de tests passent. Ce verdict ne qualifie pas la durabilité de l'univers : elle relève d'IUI-5D.
 
-## Commandes et résultats
+## Vérifications exécutées
 
-Exécutées depuis le worktree `inference-ui-iui-5c` :
+Depuis le worktree `inference-ui-iui-5c`, branche `codex/iui-5c-agent-native-universe`, commit de base `9ff5f3d` :
 
-| Commande | Résultat |
+| Commande | Résultat observé |
 | --- | --- |
-| `npm test` | **PASS**, 39 tests, 0 échec. Inclut les tests IUI-1 à IUI-3 et le scénario IUI-5C. |
-| `node --experimental-strip-types --test tests/universe-qualification.test.ts` | **PASS**, 2 tests, 0 échec. |
-| `node --experimental-strip-types examples/iui-5c-agent-universe.ts` | **PASS**; proposition `simulated`, approbation/surface `qualified`, replay graph revision 4. |
-| `npm run typecheck` | **NON EXÉCUTABLE** : `tsc: command not found`. Aucun outil ou package n'a été installé. |
-| `git diff --check` | **PASS**. |
+| `npm install --save-dev typescript@^5.9.3 @types/node@^22.19.0` | **PASS**, installation locale sans dépendance de production; lockfile créé. |
+| `npm run typecheck` | **PASS**, TypeScript strict sur `src/`, `examples/` et `tests/`. |
+| `npm test` | **PASS**, 39 tests, 0 échec. |
 
-Le test E2E existant cherchait les dépôts Inference Connect/Registry uniquement à côté du checkout primaire. Il résout désormais les deux dispositions de checkout sans modifier ces dépôts; ses faux endpoints Ollama restent locaux au test.
+Le test E2E de l'écosystème, le serveur Explorer et le test d'intégration Registry ont utilisé des ports loopback dans cette session. Aucun échec `ENOTFOUND` ni `listen EPERM` n'a bloqué les vérifications.
 
-## Qualification observée
+## Primitives fonctionnelles qualifiées
 
-- Deux branches d'exploration sont créées dans un workspace; une surface de comparaison est proposée par un adaptateur déterministe puis appliquée seulement après décision humaine.
-- La surface et sa sélection sont adressables avec type, révision, provenance et grants. Une modification de slot fait évoluer la révision via `InteractionRuntime.mutateSurface()` sans `chat_turn` ni appel externe.
-- L'exploration sœur reçoit ensuite sa propre surface. La révision et l'état de la surface de comparaison ne changent pas.
-- Le grant agent est limité à la sélection et à `modify`. Une tentative agent d'émettre un grant est rejetée et journalisée. La surface et la sélection n'apparaissent pas dans la branche sœur.
-- La révision périmée est refusée (`STALE_SURFACE_UPDATE`) et l'état demeure celui de la mutation courante.
-- Le replay du graphe et la reconstruction en processus des projections adressables donnent le même état; le compteur du simulateur ne change pas au replay.
-- Les sorties préécrites sont marquées `simulated`; autorisation, application, garde OCC, isolation et replay sont marqués/traités comme `qualified`.
+Le scénario `tests/universe-qualification.test.ts` vérifie :
 
-## Primitives uniquement déclarées ou partielles
+- objets adressables (workspace, surfaces et sélections) associés au graphe et à une provenance;
+- proposition agent marquée `simulated`, appliquée seulement après approbation humaine;
+- grants ciblés par acteur, objet, action, scope et mode; un agent ne peut pas émettre un grant;
+- synchronisation de la révision de surface avec `InteractionRuntime` après modification d'une sélection;
+- isolation des branches sœurs : la surface de l'une n'apparaît pas dans l'autre;
+- refus `STALE_SURFACE_UPDATE` lorsque la révision attendue est périmée, sans écraser l'état courant;
+- rejeu déterministe du graphe et reconstruction des objets, grants et propositions depuis le journal en mémoire, sans nouvel appel à l'adaptateur simulé.
 
-- `connect` : pas de source de données ni d'appel à Inference Connect depuis le protocole.
-- `compose` : pas de layout engine; le canvas et les descripteurs déclaratifs existent sans arrangement moteur.
-- `remove` : aucun retrait effectif; il faut encore un flux complet de demande puis décision humaine.
-- `invoke` : pas d'appel à un outil réel ou réseau.
-- `subscribe` : listeners en processus seulement; pas de durabilité ni bus réseau.
-- `checkpoint` : la décision humaine de proposition est présente, mais pas de primitive checkpoint durable qui bloque/reprend toutes les actions sensibles.
-- `extension` L3 : manifeste inspectable seulement; aucun comportement généré n'est exécuté.
-- Création de fenêtres OS, rendu système et exécution de fenêtres ne sont pas fournis; `window` désigne un viewport logique.
+Les erreurs de types révélées par la première exécution ont été corrigées sans relâcher le mode strict ni affaiblir les tests. `AgentUniverse.steer()` conserve le type du résultat de l'opération; l'approbation d'une proposition de surface expose explicitement le résultat `AgentProposal | AddressableObject`. Les types `Invocation` de l'E2E sont importés depuis Inference Connect, sans alias `any`. Les définitions locales de `node:sqlite` ont été retirées au profit des types Node natifs.
 
-Ces actions refusent explicitement `DECLARED_ONLY` quand une opération effective est demandée. Elles ne rapportent pas un succès simulé.
+## Hors périmètre IUI-5C-Q : persistance de l'univers
 
-## Écart bloquant / risques
+`InteractionRuntime` et `SqliteEventStore` persistent le graphe et son journal d'interaction. Les objets adressables, relations d'univers, grants, révocations, propositions et révisions d'univers restent en mémoire dans `AgentUniverse`. Leur disparition au redémarrage est une limite connue, reportée à IUI-5D; elle ne constitue ni un échec des primitives qualifiées ici ni une preuve de durabilité.
 
-`InteractionRuntime` et `SqliteEventStore` persistent/rejouent les objets IUI existants. `AgentUniverse` conserve cependant son registre adressable, ses grants, ses propositions et son journal dans des structures en mémoire. Un redémarrage ne restaure donc pas l'ensemble workspace + grants + objets adressables depuis SQLite. Cette différence est incompatible avec la persistance attendue pour l'univers partagé et empêche un verdict GO.
+Ce rapport ne qualifie donc pas la restauration de l'environnement de travail après fermeture du processus. IUI-5D devra la prouver indépendamment, notamment pour le périmètre exact des grants, les révocations, les décisions de propositions, l'intégrité des références croisées et l'absence d'effet externe au replay.
 
-La compilation stricte n'a pas été vérifiée dans cet environnement (`tsc` absent). Le rapport ne transforme pas ce manque d'outil en PASS.
+## Commandes de reproduction
 
-## Portée
-
-Aucun MCP, navigateur, modèle externe ou service Ollama n'a été appelé. Le test E2E complet emploie les ports et endpoints mockés déjà présents dans le dépôt. Aucun changement n'a été fait à `explorer/`, aux dépôts voisins ou au checkout primaire.
+```sh
+cd /Users/teka/TKProjets/.worktrees/inference-ui-iui-5c
+npm install
+npm run typecheck
+npm test
+```

@@ -1,4 +1,3 @@
-/// <reference path="./node-sqlite.d.ts" />
 import { DatabaseSync } from 'node:sqlite';
 import {
   InferenceUIError,

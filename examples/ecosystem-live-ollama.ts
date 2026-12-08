@@ -11,7 +11,7 @@ import {
   type Binding,
   type UsagePolicy,
   type UseContext,
-} from '../../inference-connect/src/index.ts';
+} from '../../../inference-connect/src/index.ts';
 import {
   InteractionRuntime,
   canonicalJson,

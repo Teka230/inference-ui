@@ -84,13 +84,13 @@ export class AgentUniverse {
     const grant: AgentGrant = { ...fields, issuedBy: grantedBy.kind === 'user' ? 'user' : 'system', id: input.id ?? this.#idFor('grant'), actions: [...input.actions] };
     this.#grants.set(grant.id, grant); this.#journal.push({ seq: this.#journal.length + 1, kind: 'grant_issued', actor: structuredClone(grantedBy), correlationId: this.#idFor('corr'), payload: { grant: structuredClone(grant) }, evidence: 'qualified' }); const target = this.#objects.get(grant.objectId); if (target) this.#put({ ...target, authority: { ...target.authority, grantIds: [...target.authority.grantIds, grant.id] } }); return structuredClone(grant);
   }
-  steer(env: SteeringEnvelope, operation: (object: AddressableObject) => UniverseResult): UniverseResult {
+  steer<T = unknown>(env: SteeringEnvelope, operation: (object: AddressableObject) => UniverseResult<T>): UniverseResult<T> {
     const object = this.#require(env.targetId);
     if (env.expectedRevision !== undefined && env.expectedRevision !== object.revision) return this.#reject(env, 'REVISION_CONFLICT', 'Addressable object revision is stale.');
     if (!this.#authorize(env, object, env.action === 'remove' || env.action === 'connect' || env.constructionLevel === 'extension')) return this.#reject(env, 'AUTHORITY_DENIED', 'No effective grant permits this actor, object and action.');
     const result = operation(structuredClone(object)); this.#record(`steering_${env.action}`, env, { targetId: env.targetId, intent: env.intent, expectedRevision: env.expectedRevision, status: result.status, result: result.value ?? result.message }, result.evidence); return result;
   }
-  #reject(env: SteeringEnvelope, code: string, message: string): UniverseResult { this.#record('action_rejected', env, { targetId: env.targetId, action: env.action, code, message }); return { status: 'refused', evidence: 'qualified', code, message }; }
+  #reject<T = unknown>(env: SteeringEnvelope, code: string, message: string): UniverseResult<T> { this.#record('action_rejected', env, { targetId: env.targetId, action: env.action, code, message }); return { status: 'refused', evidence: 'qualified', code, message }; }
   createCanvas(workspaceId: Ref, actor: Actor, id = this.#idFor('canvas')): AddressableObject {
     const w = this.#workspaces.get(workspaceId); if (!w) throw new InferenceUIError('INVALID_REFERENCE', `Unknown workspace "${workspaceId}"`); w.canvases.add(id);
     return this.#put({ id, type: 'canvas', revision: 1, provenance: { graphId: w.graphId, actor }, authority: { workspaceId, grantIds: [] }, data: { surfaceIds: [], windowIds: [] } });
@@ -130,10 +130,10 @@ export class AgentUniverse {
     this.#require(targetId); const id = this.#idFor('proposal'); const proposal: AgentProposal = { id, kind: 'extension', targetId, payload: { workspaceId, manifest: structuredClone(manifest) }, status: 'pending', evidence: 'simulated' };
     this.#proposals.set(id, proposal); const env: SteeringEnvelope = { actor, targetId, intent: 'propose extension', action: 'create', constructionLevel: 'extension', correlationId: this.#idFor('corr') }; this.#record('agent_proposed_extension', env, proposal as unknown as Record<string, unknown>, 'simulated'); return { status: 'proposed', evidence: 'simulated', value: structuredClone(proposal) };
   }
-  decideProposal(proposalId: Ref, actor: Actor, approve: boolean): UniverseResult<AgentProposal> {
+  decideProposal(proposalId: Ref, actor: Actor, approve: boolean): UniverseResult<AgentProposal | AddressableObject> {
     if (actor.kind !== 'user') return { status: 'refused', evidence: 'qualified', code: 'HUMAN_DECISION_REQUIRED', message: 'Only a human can decide a proposal.' };
     const p = this.#proposals.get(proposalId); if (!p || p.status !== 'pending') return { status: 'refused', evidence: 'qualified', code: 'INVALID_PROPOSAL', message: 'Proposal is absent or no longer pending.' };
-    if (p.kind === 'surface' && approve) return this.approveSurfaceProposal(proposalId, actor) as UniverseResult<AgentProposal>;
+    if (p.kind === 'surface' && approve) return this.approveSurfaceProposal(proposalId, actor);
     p.status = approve ? 'approved' : 'rejected'; const env: SteeringEnvelope = { actor, targetId: p.targetId, intent: approve ? 'approve proposal' : 'reject proposal', action: 'checkpoint', correlationId: this.#idFor('corr') }; this.#record('proposal_decided', env, { proposalId, status: p.status }); return { status: 'applied', evidence: 'qualified', value: structuredClone(p) };
   }
   selectSurface(surfaceId: Ref, selector: { kind: 'pointer' | 'slot'; value: string }, actor: Actor, id = this.#idFor('selection')): AddressableObject {

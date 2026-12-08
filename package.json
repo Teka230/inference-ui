@@ -15,6 +15,10 @@
     "example:live-ollama": "node --experimental-strip-types examples/ecosystem-live-ollama.ts",
     "explorer": "node --experimental-strip-types examples/explorer-demo.ts",
     "explorer:ollama": "IUI_CONNECT_MODE=ollama-live node --experimental-strip-types examples/explorer-demo.ts",
-    "typecheck": "tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --allowImportingTsExtensions src/*.ts examples/*.ts examples/support/*.ts tests/*.test.ts"
+    "typecheck": "tsc --noEmit --strict --types node --target ES2022 --module NodeNext --moduleResolution NodeNext --allowImportingTsExtensions src/*.ts examples/*.ts examples/support/*.ts tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
   }
 }
