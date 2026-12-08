@@ -144,6 +144,17 @@ export class AgentUniverse {
           throw new InferenceUIError('INTEGRITY_ERROR', `Conversation "${object.id}" does not match the chat turns of its branch`);
         }
       }
+      if (object.type === 'tool') {
+        const profileRef = object.data.profileRef;
+        const graph = workspace?.runtime.getGraph();
+        const runIds = object.data.runIds;
+        if (typeof profileRef !== 'string' || !profileRef || object.id !== `tool:${profileRef}` || object.data.opaque !== true) {
+          throw new InferenceUIError('INTEGRITY_ERROR', `Tool "${object.id}" is not an opaque profile reference`);
+        }
+        if (runIds !== undefined && (!Array.isArray(runIds) || runIds.some((runId) => graph?.runs[String(runId)]?.profileRef !== profileRef))) {
+          throw new InferenceUIError('INTEGRITY_ERROR', `Tool "${object.id}" cites a run that does not use its profile`);
+        }
+      }
       if (object.type === 'selection' && this.#objects.get(String(object.data.parentSurfaceId))?.type !== 'surface') throw new InferenceUIError('INTEGRITY_ERROR', `Selection "${object.id}" references a missing parent surface`);
       if (object.type === 'window' && !['canvas', 'surface'].includes(this.#objects.get(String(object.data.targetId))?.type ?? '')) throw new InferenceUIError('INTEGRITY_ERROR', `Window "${object.id}" references a missing logical viewport target`);
       for (const grantId of object.authority.grantIds) {
@@ -202,6 +213,7 @@ export class AgentUniverse {
     }
     this.#syncConversation(event, graph, workspace.id);
     this.#syncArtifact(event, graph, workspace.id);
+    this.#syncTool(event, graph, workspace.id);
   }
   #syncBranch(workspaceId: Ref, branch: Branch): void {
     const existing = this.#objects.get(branch.id);
@@ -249,6 +261,25 @@ export class AgentUniverse {
       provenance: artifact.provenance,
       authority: { workspaceId, branchId: artifact.branchId, grantIds: [] },
       data: { artifactId: artifact.id, title: artifact.title },
+    });
+  }
+  #syncTool(event: InteractionEvent, graph: InteractionGraph, workspaceId: Ref): void {
+    if (event.kind !== 'inference_run_registered' || !event.profileRef) return;
+    const run = graph.runs[event.runId];
+    if (!run || run.profileRef !== event.profileRef) return;
+    const id = `tool:${event.profileRef}`;
+    const existing = this.#objects.get(id);
+    if (existing && existing.type !== 'tool') throw new InferenceUIError('INTEGRITY_ERROR', `Tool "${id}" collides with a ${existing.type}.`);
+    const prior = Array.isArray(existing?.data.runIds) ? existing.data.runIds.filter((runId): runId is string => typeof runId === 'string') : [];
+    const runIds = prior.includes(run.id) ? prior : [...prior, run.id];
+    if (existing && existing.data.profileRef === event.profileRef && existing.data.opaque === true && prior.length === runIds.length) return;
+    this.#put({
+      id,
+      type: 'tool',
+      revision: existing ? existing.revision + 1 : 1,
+      provenance: run.provenance,
+      authority: { workspaceId, grantIds: existing?.authority.grantIds ?? [] },
+      data: { profileRef: event.profileRef, opaque: true, runIds },
     });
   }
   #followGraphSurface(event: InteractionEvent, graph: InteractionGraph): void {

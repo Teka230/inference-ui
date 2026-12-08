@@ -66,6 +66,7 @@ function byId<T extends { id: string }>(left: T, right: T): number {
 function objectLabel(object: AddressableObject): string | null {
   if (typeof object.data.name === 'string' && object.data.name.trim()) return object.data.name;
   if (typeof object.data.title === 'string' && object.data.title.trim()) return object.data.title;
+  if (typeof object.data.profileRef === 'string' && object.data.profileRef.trim()) return object.data.profileRef;
   return null;
 }
 
