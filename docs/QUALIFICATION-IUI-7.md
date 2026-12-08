@@ -14,5 +14,6 @@ Verdict : GO — critères automatisés satisfaits sur `codex/iui-7-local-primit
 | Reprise de checkpoint IUI-6 inchangée | PASS — reprise conserve le mode, n'exécute pas `remove`; suite IUI-6 existante verte |
 | `npm test` | PASS — 51/51 |
 | `npm run typecheck` | PASS — code de sortie 0 |
+| `npm run example:iui7` | PASS — seed puis restauration dans deux processus |
 
 La qualification couvre les tests automatisés et l'exemple déterministe en deux processus. Aucun parcours UI ou runtime interactif n'est inclus dans ce lot.

@@ -1,9 +1,32 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { AgentUniverse, openEventStore } from '../src/index.ts';
 
 const dbPath = process.env.IUI_7_DB;
 const phase = process.env.IUI_7_PHASE;
-if (!dbPath || (phase !== 'seed' && phase !== 'restore')) throw new Error('Set IUI_7_DB and IUI_7_PHASE=seed|restore.');
+if (!dbPath || (phase !== 'seed' && phase !== 'restore')) {
+  const dir = mkdtempSync(join(tmpdir(), 'iui7-example-'));
+  const db = join(dir, 'universe.sqlite');
+  const scriptPath = fileURLToPath(import.meta.url);
+  try {
+    for (const childPhase of ['seed', 'restore'] as const) {
+      const child = spawnSync(process.execPath, ['--experimental-strip-types', scriptPath], {
+        encoding: 'utf8',
+        env: { ...process.env, IUI_7_DB: db, IUI_7_PHASE: childPhase },
+      });
+      if (child.stdout) process.stdout.write(child.stdout);
+      if (child.stderr) process.stderr.write(child.stderr);
+      if (child.status !== 0) throw new Error(`IUI-7 ${childPhase} process exited with status ${child.status}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  process.exit(0);
+}
 const human = { kind: 'user' as const, id: 'human-iui7' };
 
 const store = openEventStore(dbPath);

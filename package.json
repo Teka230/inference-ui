@@ -14,6 +14,7 @@
     "example:iui2": "node --experimental-strip-types examples/iui2-bridges-and-sqlite.ts",
     "example:iui5d": "node --experimental-strip-types examples/iui-5d-persistent-universe.ts",
     "example:iui6": "node --experimental-strip-types examples/iui-6-contextual-steering.ts",
+    "example:iui7": "node --experimental-strip-types examples/iui-7-local-primitives.ts",
     "example:live-ollama": "node --experimental-strip-types examples/ecosystem-live-ollama.ts",
     "explorer": "node --experimental-strip-types examples/explorer-demo.ts",
     "explorer:ollama": "IUI_CONNECT_MODE=ollama-live node --experimental-strip-types examples/explorer-demo.ts",
