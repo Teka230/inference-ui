@@ -7,6 +7,7 @@ export type UniverseAction = 'create' | 'modify' | 'connect' | 'observe' | 'comp
 export type AutonomyMode = 'manual' | 'shared' | 'autonomous';
 export type ConstructionLevel = 'configuration' | 'composition' | 'extension';
 export type SteeringIntent = 'deepen' | 'compare' | 'correct' | string;
+export type ContextualSteeringIntent = 'deepen' | 'compare' | 'correct';
 
 export interface AddressableObject {
   id: Ref; type: AddressableType; revision: number; provenance: unknown;
@@ -21,6 +22,13 @@ export interface SteeringEnvelope {
 }
 export interface UniverseResult<T = unknown> { status: 'applied' | 'proposed' | 'observed' | 'refused'; evidence: 'qualified' | 'simulated'; value?: T; code?: string; message?: string; }
 export interface AgentProposal { id: Ref; kind: 'surface' | 'extension'; targetId: Ref; payload: Record<string, unknown>; status: 'pending' | 'approved' | 'rejected' | 'stale'; evidence: 'simulated'; }
+export interface SteeringCheckpoint { status: 'open' | 'resumed' | 'rejected'; action: UniverseAction; payload: Record<string, unknown>; decidedBy?: Ref; }
+export interface ContextualSteering {
+  id: Ref; actorId: Ref; targetId: Ref; targetRevision: number; intent: ContextualSteeringIntent;
+  requestedMode: AutonomyMode; effectiveMode: AutonomyMode; grantId: Ref; contextRefs: readonly Ref[];
+  correlationId: Ref; checkpoint?: SteeringCheckpoint;
+}
+export interface SteeringActionProposal { id: Ref; steeringId: Ref; targetId: Ref; action: UniverseAction; payload: Record<string, unknown>; status: 'pending' | 'rejected'; }
 export interface UniverseWorkspace { id: Ref; runtime: InteractionRuntime; graphId: Ref; canvases: Set<Ref>; }
 export type WorkspaceReference = Pick<UniverseWorkspace, 'id' | 'graphId'>;
 
@@ -50,6 +58,8 @@ export class AgentUniverse {
   readonly #workspaces = new Map<Ref, UniverseWorkspace>();
   readonly #grants = new Map<Ref, AgentGrant>();
   readonly #proposals = new Map<Ref, AgentProposal>();
+  readonly #steerings = new Map<Ref, ContextualSteering>();
+  readonly #steeringProposals = new Map<Ref, SteeringActionProposal>();
   readonly #journal: UniverseJournalEvent[] = [];
   readonly #listeners = new Map<Ref, Set<(object: AddressableObject) => void>>();
   readonly #store?: SqliteEventStore;
@@ -57,6 +67,8 @@ export class AgentUniverse {
   get objects(): ReadonlyMap<Ref, AddressableObject> { return new Map([...this.#objects].map(([id, value]) => [id, structuredClone(value)])); }
   get grants(): ReadonlyMap<Ref, AgentGrant> { return new Map([...this.#grants].map(([id, value]) => [id, structuredClone(value)])); }
   get proposals(): ReadonlyMap<Ref, AgentProposal> { return new Map([...this.#proposals].map(([id, value]) => [id, structuredClone(value)])); }
+  get steerings(): ReadonlyMap<Ref, ContextualSteering> { return new Map([...this.#steerings].map(([id, value]) => [id, structuredClone(value)])); }
+  get steeringProposals(): ReadonlyMap<Ref, SteeringActionProposal> { return new Map([...this.#steeringProposals].map(([id, value]) => [id, structuredClone(value)])); }
   get journal(): ReadonlyArray<{ seq: number; kind: string; actor: Actor; correlationId: Ref; payload: Record<string, unknown>; evidence: 'qualified' | 'simulated' }> { return structuredClone(this.#journal); }
   static restore(store: SqliteEventStore): AgentUniverse {
     const universe = new AgentUniverse({ store });
@@ -65,8 +77,10 @@ export class AgentUniverse {
     for (const [id, object] of replayed.objects) universe.#objects.set(id, structuredClone(object));
     for (const [id, grant] of replayed.grants) universe.#grants.set(id, structuredClone(grant));
     for (const [id, proposal] of replayed.proposals) universe.#proposals.set(id, structuredClone(proposal));
+    for (const [id, steering] of replayed.steerings) universe.#steerings.set(id, structuredClone(steering));
+    for (const [id, proposal] of replayed.steeringProposals) universe.#steeringProposals.set(id, structuredClone(proposal));
     const generatedIds = [
-      ...universe.#objects.keys(), ...universe.#grants.keys(), ...universe.#proposals.keys(),
+      ...universe.#objects.keys(), ...universe.#grants.keys(), ...universe.#proposals.keys(), ...universe.#steerings.keys(), ...universe.#steeringProposals.keys(),
       ...universe.#journal.map(event => event.correlationId),
     ];
     universe.#id = generatedIds.reduce((max, id) => Math.max(max, Number(/-(\d+)$/.exec(id)?.[1] ?? 0)), 0);
@@ -120,6 +134,15 @@ export class AgentUniverse {
         if (!workspace || !workspace.runtime.getGraph().branches[String(proposal.payload.branchId)]) throw new InferenceUIError('INTEGRITY_ERROR', `Proposal "${proposal.id}" references a missing workspace branch`);
       }
     }
+    for (const steering of this.#steerings.values()) {
+      const target = this.#objects.get(steering.targetId);
+      const grant = this.#grants.get(steering.grantId);
+      if (!steering.id || !target || target.revision < steering.targetRevision || !grant || grant.actorId !== steering.actorId || grant.objectId !== steering.targetId || !grant.actions.includes('modify') || !['deepen', 'compare', 'correct'].includes(steering.intent) || !['manual', 'shared', 'autonomous'].includes(steering.requestedMode) || !['manual', 'shared', 'autonomous'].includes(steering.effectiveMode) || !Array.isArray(steering.contextRefs) || typeof steering.correlationId !== 'string') {
+        throw new InferenceUIError('INTEGRITY_ERROR', `Malformed or dangling steering "${steering.id}"`);
+      }
+      if (steering.checkpoint && (!['open', 'resumed', 'rejected'].includes(steering.checkpoint.status) || !['remove', 'connect', 'create', 'checkpoint'].includes(steering.checkpoint.action))) throw new InferenceUIError('INTEGRITY_ERROR', `Malformed checkpoint on steering "${steering.id}"`);
+    }
+    for (const proposal of this.#steeringProposals.values()) if (!this.#steerings.has(proposal.steeringId) || !this.#objects.has(proposal.targetId) || proposal.status !== 'pending' && proposal.status !== 'rejected') throw new InferenceUIError('INTEGRITY_ERROR', `Malformed steering proposal "${proposal.id}"`);
     if (workspaces.length !== this.#workspaces.size) throw new InferenceUIError('INTEGRITY_ERROR', 'One or more persisted workspaces could not be restored');
   }
   #id = 0;
@@ -140,6 +163,100 @@ export class AgentUniverse {
     if (grant.mode === 'manual') return false;
     if (grant.mode === 'shared' && !['modify', 'observe', 'inspect', 'invoke', 'subscribe'].includes(env.action)) return false;
     return true;
+  }
+  openSteering(input: { id?: Ref; actor: Actor; actorId: Ref; targetId: Ref; expectedRevision: number; intent: ContextualSteeringIntent; mode: AutonomyMode; contextRefs?: readonly Ref[]; correlationId: Ref; grantId: Ref }): UniverseResult<ContextualSteering> {
+    return this.#atomic(() => {
+      const env: SteeringEnvelope = { actor: input.actor, targetId: input.targetId, intent: input.intent, action: 'modify', expectedRevision: input.expectedRevision, contextRefs: input.contextRefs, correlationId: input.correlationId };
+      if (input.actor.kind !== 'user') return this.#reject(env, 'HUMAN_DECISION_REQUIRED', 'Only a human can open contextual steering.');
+      if (!['deepen', 'compare', 'correct'].includes(input.intent) || !['manual', 'shared', 'autonomous'].includes(input.mode)) return this.#reject(env, 'VALIDATION_ERROR', 'Steering intent or mode is invalid.');
+      const target = this.#objects.get(input.targetId);
+      if (!target) return this.#reject(env, 'INVALID_REFERENCE', 'Steering target does not exist.');
+      if (target.revision !== input.expectedRevision) return this.#reject(env, 'REVISION_CONFLICT', 'Steering target revision is stale.');
+      if ((input.contextRefs ?? []).some(ref => { const context = this.#objects.get(ref); return !context || context.authority.workspaceId !== target.authority.workspaceId; })) return this.#reject(env, 'INVALID_REFERENCE', 'Every steering context reference must exist in the target workspace.');
+      const grant = this.#grants.get(input.grantId);
+      if (!grant || grant.revoked || grant.actorId !== input.actorId || grant.objectId !== input.targetId || !grant.actions.includes('modify')) return this.#reject(env, 'AUTHORITY_DENIED', 'Steering requires the named agent to hold an active modify grant on the target.');
+      const steeringId = input.id ?? this.#idFor('steering');
+      if (this.#steerings.has(steeringId)) return this.#reject(env, 'DUPLICATE_ID', `Steering "${steeringId}" already exists.`);
+      const rank: Record<AutonomyMode, number> = { manual: 0, shared: 1, autonomous: 2 };
+      const effectiveMode = rank[input.mode] <= rank[grant.mode] ? input.mode : grant.mode;
+      const steering: ContextualSteering = { id: steeringId, actorId: grant.actorId, targetId: input.targetId, targetRevision: target.revision, intent: input.intent, requestedMode: input.mode, effectiveMode, grantId: grant.id, contextRefs: [...(input.contextRefs ?? [])], correlationId: input.correlationId };
+      this.#record('steering_opened', env, { steering: structuredClone(steering) }); this.#steerings.set(steering.id, steering);
+      return { status: 'applied', evidence: 'qualified', value: structuredClone(steering) };
+    });
+  }
+  applySteeringModification(steeringId: Ref, input: { actor: Actor; expectedRevision: number; expectedSurfaceRevision: number; patch: Record<string, unknown> }): UniverseResult {
+    return this.#atomic(() => {
+      const steering = this.#steerings.get(steeringId);
+      if (!steering) return { status: 'refused', evidence: 'qualified', code: 'INVALID_STEERING', message: 'Steering does not exist.' };
+      const env: SteeringEnvelope = { actor: input.actor, targetId: steering.targetId, intent: steering.intent, action: 'modify', expectedRevision: input.expectedRevision, contextRefs: steering.contextRefs, correlationId: steering.correlationId };
+      if (input.actor.kind !== 'agent' || input.actor.id !== steering.actorId) return this.#reject(env, 'AUTHORITY_DENIED', 'Only the steered agent may act through this steering.');
+      if (steering.checkpoint?.status === 'open') return this.#reject(env, 'CHECKPOINT_OPEN', 'A human decision is required before this steering can continue.');
+      const grant = this.#grants.get(steering.grantId);
+      if (!grant || grant.revoked || grant.actorId !== input.actor.id || grant.objectId !== steering.targetId || !grant.actions.includes('modify')) return this.#reject(env, 'AUTHORITY_DENIED', 'The steering grant is absent, revoked or outside this target.');
+      const target = this.#objects.get(steering.targetId);
+      if (!target || target.revision !== input.expectedRevision) return this.#reject(env, 'REVISION_CONFLICT', 'Steering target revision is stale.');
+      if (steering.effectiveMode === 'manual') {
+        const proposal: SteeringActionProposal = { id: this.#idFor('steering-proposal'), steeringId, targetId: steering.targetId, action: 'modify', payload: { expectedRevision: input.expectedRevision, expectedSurfaceRevision: input.expectedSurfaceRevision, patch: structuredClone(input.patch) }, status: 'pending' };
+        this.#record('steering_action_proposed', env, { proposal: structuredClone(proposal) }); this.#steeringProposals.set(proposal.id, proposal);
+        return { status: 'proposed', evidence: 'qualified', value: structuredClone(proposal) };
+      }
+      if (!grant.actions.includes('modify')) return this.#reject(env, 'AUTHORITY_DENIED', 'The grant does not permit modify.');
+      const selection = this.#require(steering.targetId);
+      if (selection.type !== 'selection') return this.#reject(env, 'INVALID_TARGET', 'The supported contextual modification target is a selection.');
+      const surfaceId = String(selection.data.parentSurfaceId); const surfaceObject = this.#require(surfaceId); const workspace = this.#workspaces.get(surfaceObject.authority.workspaceId)!; const branchId = String(surfaceObject.authority.branchId); const surface = workspace.runtime.getGraph().surfaces[surfaceId];
+      if (input.expectedSurfaceRevision !== surface.revision) return this.#reject(env, 'STALE_SURFACE_UPDATE', 'Selected surface revision is stale.');
+      const changed = workspace.runtime.mutateSurface({ branchId, surfaceId, expectedSurfaceRevision: input.expectedSurfaceRevision, statePatch: patchSelection(surface.state, selection.data.selector as { kind: 'pointer' | 'slot'; value: string }, input.patch), actor: input.actor });
+      this.#put({ ...surfaceObject, revision: changed.revision, provenance: changed.provenance });
+      selection.data.surfaceRevision = changed.revision; selection.revision += 1; this.#put(selection);
+      this.#record('steering_action_applied', env, { steeringId, targetId: steering.targetId, targetRevision: target.revision, resultRevision: selection.revision });
+      return { status: 'applied', evidence: 'qualified', value: changed };
+    });
+  }
+  requestSteeringAction(steeringId: Ref, input: { actor: Actor; action: UniverseAction; payload?: Record<string, unknown> }): UniverseResult {
+    return this.#atomic(() => {
+      const steering = this.#steerings.get(steeringId);
+      if (!steering) return { status: 'refused', evidence: 'qualified', code: 'INVALID_STEERING', message: 'Steering does not exist.' };
+      const env: SteeringEnvelope = { actor: input.actor, targetId: steering.targetId, intent: steering.intent, action: input.action, contextRefs: steering.contextRefs, correlationId: steering.correlationId };
+      if (input.actor.kind !== 'agent' || input.actor.id !== steering.actorId) return this.#reject(env, 'AUTHORITY_DENIED', 'Only the steered agent may act through this steering.');
+      if (steering.checkpoint?.status === 'open') return this.#reject(env, 'CHECKPOINT_OPEN', 'A human decision is required before this steering can continue.');
+      if (!['create', 'modify', 'connect', 'observe', 'compose', 'remove', 'inspect', 'invoke', 'subscribe', 'checkpoint'].includes(input.action)) return this.#reject(env, 'VALIDATION_ERROR', 'Steering action is invalid.');
+      if (['remove', 'connect', 'create', 'checkpoint'].includes(input.action)) {
+        const grant = this.#grants.get(steering.grantId);
+        if (!grant || grant.revoked || grant.actorId !== input.actor.id || grant.objectId !== steering.targetId) return this.#reject(env, 'AUTHORITY_DENIED', 'The steering grant is absent, revoked or outside this target.');
+        const updated = { ...steering, checkpoint: { status: 'open' as const, action: input.action, payload: structuredClone(input.payload ?? {}) } };
+        this.#record('steering_checkpoint_opened', env, { steeringId, checkpoint: structuredClone(updated.checkpoint) });
+        this.#steerings.set(steeringId, updated);
+        return { status: 'proposed', evidence: 'qualified', value: structuredClone(updated.checkpoint) };
+      }
+      return this.#reject(env, 'DECLARED_ONLY', 'This action is not implemented by contextual steering.');
+    });
+  }
+  requestSteeringModeChange(steeringId: Ref, actor: Actor, requestedMode: AutonomyMode): UniverseResult {
+    return this.#atomic(() => {
+      const steering = this.#steerings.get(steeringId);
+      const env: SteeringEnvelope = { actor, targetId: steering?.targetId ?? steeringId, intent: steering?.intent ?? 'correct', action: 'checkpoint', correlationId: steering?.correlationId ?? this.#idFor('corr') };
+      if (!steering) return this.#reject(env, 'INVALID_STEERING', 'Steering does not exist.');
+      if (!['manual', 'shared', 'autonomous'].includes(requestedMode)) return this.#reject(env, 'VALIDATION_ERROR', 'Requested steering mode is invalid.');
+      if (actor.kind !== 'agent' || actor.id !== steering.actorId) return this.#reject(env, 'AUTHORITY_DENIED', 'Only the steered agent can request a mode change, and it cannot grant itself authority.');
+      if (steering.checkpoint?.status === 'open') return this.#reject(env, 'CHECKPOINT_OPEN', 'A human decision is required before this steering can continue.');
+      const checkpoint: SteeringCheckpoint = { status: 'open', action: 'checkpoint', payload: { requestedMode } };
+      this.#record('steering_checkpoint_opened', env, { steeringId, checkpoint });
+      this.#steerings.set(steeringId, { ...steering, checkpoint });
+      return { status: 'proposed', evidence: 'qualified', value: structuredClone(checkpoint) };
+    });
+  }
+  decideSteeringCheckpoint(steeringId: Ref, actor: Actor, decision: 'resume' | 'reject'): UniverseResult<ContextualSteering> {
+    return this.#atomic(() => {
+      const current = this.#steerings.get(steeringId);
+      if (actor.kind !== 'user') return { status: 'refused', evidence: 'qualified', code: 'HUMAN_DECISION_REQUIRED', message: 'Only a human can decide a steering checkpoint.' };
+      if (!current?.checkpoint || current.checkpoint.status !== 'open') return { status: 'refused', evidence: 'qualified', code: 'INVALID_CHECKPOINT', message: 'No open steering checkpoint exists.' };
+      if (decision !== 'resume' && decision !== 'reject') return { status: 'refused', evidence: 'qualified', code: 'VALIDATION_ERROR', message: 'Checkpoint decision is invalid.' };
+      const steering = { ...current, checkpoint: { ...current.checkpoint, status: decision === 'resume' ? 'resumed' as const : 'rejected' as const, decidedBy: actor.id } };
+      const env: SteeringEnvelope = { actor, targetId: steering.targetId, intent: steering.intent, action: 'checkpoint', correlationId: steering.correlationId };
+      this.#record('steering_checkpoint_decided', env, { steeringId, decision, checkpoint: structuredClone(steering.checkpoint) });
+      this.#steerings.set(steeringId, steering);
+      return { status: 'applied', evidence: 'qualified', value: structuredClone(steering) };
+    });
   }
   createWorkspace(input: { id?: Ref; title: string; goal: string; actor?: Actor }): WorkspaceReference {
     return this.#atomic(() => {
@@ -260,8 +377,8 @@ export class AgentUniverse {
   subscribe(id: Ref, listener: (object: AddressableObject) => void): () => void { this.#require(id); const set = this.#listeners.get(id) ?? new Set(); set.add(listener); this.#listeners.set(id, set); return () => set.delete(listener); }
   getGraph(workspaceId: Ref): InteractionGraph { const w = this.#workspaces.get(workspaceId); if (!w) throw new InferenceUIError('INVALID_REFERENCE', `Unknown workspace "${workspaceId}"`); return w.runtime.getGraph(); }
   replay(workspaceId: Ref): InteractionGraph { const w = this.#workspaces.get(workspaceId); if (!w) throw new InferenceUIError('INVALID_REFERENCE', `Unknown workspace "${workspaceId}"`); return w.runtime.replay(); }
-  replayAddressables(): { objects: Map<Ref, AddressableObject>; grants: Map<Ref, AgentGrant>; proposals: Map<Ref, AgentProposal> } {
-    const objects = new Map<Ref, AddressableObject>(); const grants = new Map<Ref, AgentGrant>(); const proposals = new Map<Ref, AgentProposal>();
+  replayAddressables(): { objects: Map<Ref, AddressableObject>; grants: Map<Ref, AgentGrant>; proposals: Map<Ref, AgentProposal>; steerings: Map<Ref, ContextualSteering>; steeringProposals: Map<Ref, SteeringActionProposal> } {
+    const objects = new Map<Ref, AddressableObject>(); const grants = new Map<Ref, AgentGrant>(); const proposals = new Map<Ref, AgentProposal>(); const steerings = new Map<Ref, ContextualSteering>(); const steeringProposals = new Map<Ref, SteeringActionProposal>();
     for (const event of this.#journal) {
       if (event.kind === 'addressable_upsert') {
         const object = event.payload.object as AddressableObject;
@@ -296,8 +413,28 @@ export class AgentUniverse {
         if (!grant || grant.revoked) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid grant revocation at universe seq ${event.seq}`);
         grant.revoked = true;
       }
+      if (event.kind === 'steering_opened') {
+        const steering = event.payload.steering as ContextualSteering;
+        if (!steering || typeof steering.id !== 'string' || steerings.has(steering.id) || !grants.has(steering.grantId) || !objects.has(steering.targetId)) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid steering opening at universe seq ${event.seq}`);
+        steerings.set(steering.id, structuredClone(steering));
+      }
+      if (event.kind === 'steering_checkpoint_opened') {
+        const steering = steerings.get(String(event.payload.steeringId)); const checkpoint = event.payload.checkpoint as SteeringCheckpoint;
+        if (!steering || steering.checkpoint?.status === 'open' || checkpoint?.status !== 'open') throw new InferenceUIError('INTEGRITY_ERROR', `Invalid steering checkpoint opening at universe seq ${event.seq}`);
+        steering.checkpoint = structuredClone(checkpoint);
+      }
+      if (event.kind === 'steering_checkpoint_decided') {
+        const steering = steerings.get(String(event.payload.steeringId)); const checkpoint = event.payload.checkpoint as SteeringCheckpoint;
+        if (!steering || steering.checkpoint?.status !== 'open' || !checkpoint || (event.payload.decision !== 'resume' && event.payload.decision !== 'reject') || checkpoint.status !== (event.payload.decision === 'resume' ? 'resumed' : 'rejected')) throw new InferenceUIError('INTEGRITY_ERROR', `Invalid steering checkpoint decision at universe seq ${event.seq}`);
+        steering.checkpoint = structuredClone(checkpoint);
+      }
+      if (event.kind === 'steering_action_proposed') {
+        const proposal = event.payload.proposal as SteeringActionProposal;
+        if (!proposal || typeof proposal.id !== 'string' || steeringProposals.has(proposal.id) || !steerings.has(proposal.steeringId) || proposal.status !== 'pending') throw new InferenceUIError('INTEGRITY_ERROR', `Invalid steering action proposal at universe seq ${event.seq}`);
+        steeringProposals.set(proposal.id, structuredClone(proposal));
+      }
     }
-    return { objects, grants, proposals };
+    return { objects, grants, proposals, steerings, steeringProposals };
   }
   getArtifact(workspaceId: Ref, artifact: ArtifactReference): AddressableObject { return this.#put({ id: artifact.id, type: 'artifact', revision: 1, provenance: artifact.provenance, authority: { workspaceId, branchId: artifact.branchId, grantIds: [] }, data: { artifactId: artifact.id } }); }
 }
