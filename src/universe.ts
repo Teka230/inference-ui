@@ -1,4 +1,4 @@
-import { InferenceUIError, type Actor, type ArtifactReference, type Branch, type InteractionGraph, type Ref, type SurfaceDescriptor } from './contracts.ts';
+import { InferenceUIError, type Actor, type ArtifactReference, type Branch, type InteractionEvent, type InteractionGraph, type Ref, type SurfaceDescriptor } from './contracts.ts';
 import { InteractionRuntime } from './runtime.ts';
 import type { SqliteEventStore, UniverseJournalEvent } from './sqlite-store.ts';
 
@@ -108,7 +108,7 @@ export class AgentUniverse {
       const runtime = InteractionRuntime.fromGraph(graph);
       const canvases = new Set([...universe.#objects.values()].filter(item => item.type === 'canvas' && item.authority.workspaceId === object.id).map(item => item.id));
       universe.#workspaces.set(object.id, { id: object.id, runtime, graphId, canvases });
-      store.attachRuntime(runtime);
+      universe.#attachRuntime(runtime);
     }
     universe.#validateRestoredState();
     return universe;
@@ -164,7 +164,36 @@ export class AgentUniverse {
   #idFor(prefix: string): Ref { this.#id += 1; return `${prefix}-${this.#id}`; }
   #appendJournal(event: UniverseJournalEvent): void { this.#store?.appendUniverseEvents([event], event.seq - 1); this.#journal.push(event); }
   #atomic<T>(fn: () => T): T { return this.#store ? this.#store.transaction(fn) : fn(); }
-  #attachRuntime(runtime: InteractionRuntime): void { this.#store?.attachRuntime(runtime); }
+  #attachRuntime(runtime: InteractionRuntime): void {
+    const follow = (event: InteractionEvent, graph: InteractionGraph) => this.#followGraphSurface(event, graph);
+    if (this.#store) this.#store.attachRuntime(runtime, { afterAppend: follow });
+    else runtime.subscribe(follow);
+  }
+  #followGraphSurface(event: InteractionEvent, graph: InteractionGraph): void {
+    if (event.kind !== 'surface_created' && event.kind !== 'surface_mutated') return;
+    const surface = graph.surfaces[event.surfaceId];
+    const workspace = [...this.#workspaces.values()].find((item) => item.graphId === graph.id);
+    if (!surface || !workspace) return;
+    const existing = this.#objects.get(surface.id);
+    if (existing && existing.type !== 'surface') throw new InferenceUIError('INTEGRITY_ERROR', `Graph surface "${surface.id}" collides with a ${existing.type}.`);
+    if (existing?.revision === surface.revision) return;
+    this.#put({
+      id: surface.id,
+      type: 'surface',
+      revision: surface.revision,
+      provenance: surface.provenance,
+      authority: { workspaceId: workspace.id, branchId: surface.branchId, grantIds: existing?.authority.grantIds ?? [] },
+      data: existing?.data ?? { surfaceId: surface.id, graphId: surface.graphId },
+    });
+    if (!existing) return;
+    for (const selection of [...this.#objects.values()]) {
+      if (selection.type !== 'selection' || selection.data.parentSurfaceId !== surface.id || selection.data.surfaceRevision === surface.revision) continue;
+      const next = structuredClone(selection);
+      next.data.surfaceRevision = surface.revision;
+      next.revision += 1;
+      this.#put(next);
+    }
+  }
   #record(kind: string, env: SteeringEnvelope, payload: Record<string, unknown>, evidence: 'qualified' | 'simulated' = 'qualified'): void {
     this.#appendJournal({ seq: this.#journal.length + 1, kind, actor: structuredClone(env.actor), correlationId: env.correlationId, payload: structuredClone(payload), evidence });
   }
@@ -348,7 +377,11 @@ export class AgentUniverse {
     const root = this.#require(workspaceId); const env: SteeringEnvelope = { actor: input.actor, targetId: workspaceId, intent: 'create', action: 'create', correlationId: this.#idFor('corr') };
     if (input.proposedByAgent && input.actor.kind === 'agent') { const id = this.#idFor('proposal'); const proposal: AgentProposal = { id, kind: 'surface', targetId: workspaceId, payload: { branchId, title: input.title, surfaceKind: input.kind, descriptor: structuredClone(input.descriptor), graphRevision: w.runtime.getGraph().revision }, status: 'pending', evidence: 'simulated' }; this.#record('agent_proposed_surface', env, proposal as unknown as Record<string, unknown>, 'simulated'); this.#proposals.set(id, proposal); return { status: 'proposed', evidence: 'simulated', value: structuredClone(proposal) as unknown as AddressableObject }; }
     const surface = w.runtime.createSurface({ branchId, surfaceKind: input.kind, title: input.title, descriptor: input.descriptor, actor: input.actor });
-    const obj = this.#put({ id: surface.id, type: 'surface', revision: surface.revision, provenance: surface.provenance, authority: { workspaceId, branchId, grantIds: [] }, data: { surfaceId: surface.id, graphId: surface.graphId } }); this.#record('surface_addressed', env, { id: surface.id, revision: surface.revision }); return { status: 'applied', evidence: 'qualified', value: obj };
+    const followed = this.#objects.get(surface.id);
+    const obj = followed?.type === 'surface' && followed.revision === surface.revision
+      ? structuredClone(followed)
+      : this.#put({ id: surface.id, type: 'surface', revision: surface.revision, provenance: surface.provenance, authority: { workspaceId, branchId, grantIds: [] }, data: { surfaceId: surface.id, graphId: surface.graphId } });
+    this.#record('surface_addressed', env, { id: surface.id, revision: surface.revision }); return { status: 'applied', evidence: 'qualified', value: obj };
     });
   }
   approveSurfaceProposal(proposalId: Ref, actor: Actor): UniverseResult<AddressableObject> {
