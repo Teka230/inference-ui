@@ -14,6 +14,8 @@ import {
 import { canonicalJson, sha256Hex } from './graph.ts';
 import { projectBranchWorkspace, projectGraph } from './projection.ts';
 import type { InteractionRuntime } from './runtime.ts';
+import type { AgentUniverse } from './universe.ts';
+import { projectUniverse } from './universe-projection.ts';
 
 /**
  * Local loopback Explorer gateway (IUI-3B).
@@ -43,6 +45,7 @@ export interface ExplorerOptions {
   runDispatcher?: RunDispatcher;
   mode?: string;
   actor?: Actor;
+  universe?: AgentUniverse;
 }
 
 export interface ExplorerServer {
@@ -198,7 +201,14 @@ export function createExplorerServer(options: ExplorerOptions): ExplorerServer {
             mode: options.mode ?? 'headless',
             runs: runDispatcher !== undefined,
             approvals: typeof runDispatcher?.decide === 'function',
+            universe: options.universe !== undefined,
           });
+        }
+        if (path === '/api/universe') {
+          if (!options.universe) {
+            return json(404, { error: 'universe_unavailable', message: 'No addressable universe is attached' });
+          }
+          return json(200, projectUniverse(options.universe));
         }
         if (path === '/api/projection') {
           return json(200, projectGraph(runtime.getState()));
@@ -242,6 +252,9 @@ export function createExplorerServer(options: ExplorerOptions): ExplorerServer {
 
       if (req.method !== 'POST') {
         return json(405, { error: 'method_not_allowed', message: 'Unsupported method' });
+      }
+      if (path === '/api/universe') {
+        return json(405, { error: 'read_only', message: 'The universe projection accepts GET only' });
       }
       if (req.headers.origin !== origin || req.headers['x-iui-explorer'] !== '1') {
         return json(403, { error: 'same_origin_required', message: 'Same-origin Explorer request required' });

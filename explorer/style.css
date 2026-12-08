@@ -46,6 +46,9 @@ textarea { width: 100%; min-height: 56px; }
 .node.selected rect { fill: #2a3d5c; }
 .node.marked rect { stroke: var(--violet); stroke-width: 3; stroke-dasharray: 4 2; }
 .node { cursor: pointer; }
+.node:focus { outline: none; }
+.node:focus rect { stroke: var(--accent); stroke-width: 3; }
+.lane-label:focus { fill: var(--accent); text-decoration: underline; outline: none; }
 #node-actions { margin-top: 10px; display: grid; gap: 6px; }
 .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
@@ -58,6 +61,12 @@ pre { background: #0c1017; border: 1px solid var(--line); border-radius: 6px; pa
 ul.plain { list-style: none; padding: 0; margin: 0; }
 ul.plain li { padding: 4px 0; border-bottom: 1px solid var(--line); }
 .notice { border: 1px solid var(--warn); color: var(--warn); border-radius: 6px; padding: 6px 8px; margin: 6px 0; font-size: 12px; }
+.surface-editor { display: grid; gap: 6px; margin-top: 8px; }
+.surface-editor label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.surface-editor button { justify-self: start; }
 .block-status { color: var(--ok); }
 .block-metric { font-size: 20px; font-weight: 600; }
+#universe-panel { margin: 0 12px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+#universe-panel[hidden] { display: none; }
+#universe-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
 @media (max-width: 1100px) { #layout { grid-template-columns: 1fr; } }

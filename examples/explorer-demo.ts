@@ -2,16 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import {
-  createConnectorRegistry,
-  createExecutionManager,
-  createOllamaConnector,
-  type Activation,
-  type Binding,
-  type UsagePolicy,
-  type UseContext,
+import type {
+  Activation,
+  Binding,
+  UsagePolicy,
+  UseContext,
 } from '../../inference-connect/src/index.ts';
 import {
+  AgentUniverse,
   InteractionRuntime,
   createConnectBridge,
   createExplorerServer,
@@ -37,17 +35,17 @@ function loadAssets(): Record<string, ExplorerAsset> {
   };
 }
 
-function seedRuntime(): InteractionRuntime {
-  const runtime = InteractionRuntime.create({
+function seedUniverse(store: ReturnType<typeof openEventStore>): { universe: AgentUniverse; runtime: InteractionRuntime } {
+  const universe = new AgentUniverse({ store });
+  const workspace = universe.createWorkspace({
+    id: 'explorer-workspace',
     title: 'Declarative vs sandboxed UI — exploration',
     goal: 'Compare surface generation modes without a chat-first constraint',
     actor: user,
-    nextId,
   });
-  const root = runtime.getState().rootNodeId;
-  const architecture = runtime.createBranch({ name: 'architecture', fromNodeId: root, actor: user });
-  const prototype = runtime.createBranch({ name: 'prototype', fromNodeId: root, actor: user });
-
+  const runtime = universe.runtimeFor(workspace.id);
+  const architecture = universe.createBranch(workspace.id, { id: 'architecture', name: 'architecture', actor: user });
+  const prototype = universe.createBranch(workspace.id, { id: 'prototype', name: 'prototype', actor: user });
   runtime.recordInteraction({
     branchId: architecture.id,
     payload: { kind: 'system_note', message: 'Explore a declarative-first interface' },
@@ -55,77 +53,62 @@ function seedRuntime(): InteractionRuntime {
   });
   runtime.recordInteraction({
     branchId: architecture.id,
-    payload: {
-      kind: 'chat_turn',
-      role: 'user',
-      content: 'Which surface mode should the first prototype use?',
-    },
+    payload: { kind: 'chat_turn', role: 'user', content: 'Which surface mode should the first prototype use?' },
     actor: user,
   });
-  runtime.createSurface({
-    branchId: architecture.id,
-    surfaceKind: 'constraints',
-    title: 'Constraints',
+  const constraints = universe.createSurface(workspace.id, architecture.id, {
+    actor: user, title: 'Constraints', kind: 'constraints',
     descriptor: { mode: 'component-based', componentId: 'ConstraintPanel', props: {} },
-    initialState: { maxLatencyMs: 800, strictIsolation: true },
-    actor: user,
-  });
-  runtime.createSurface({
-    branchId: architecture.id,
-    surfaceKind: 'summary',
-    title: 'Analysis summary',
-    descriptor: {
-      mode: 'declarative',
-      dialect: 'iui-minimal/v1',
-      spec: {
-        blocks: [
-          { type: 'text', text: 'Run an inference on this branch to fill the summary.' },
-          { type: 'status', label: 'draft' },
-        ],
-      },
-    },
-    initialState: { text: '' },
-    actor: user,
-  });
-
+  }).value;
+  const summary = universe.createSurface(workspace.id, architecture.id, {
+    actor: user, title: 'Analysis summary', kind: 'summary',
+    descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [{ type: 'text', text: 'Run an inference on this branch to fill the summary.' }, { type: 'status', label: 'draft' }] } },
+  }).value;
   runtime.recordInteraction({
     branchId: prototype.id,
     payload: { kind: 'system_note', message: 'Prototype a sandboxed widget (metadata only for now)' },
     actor: user,
   });
-  runtime.createSurface({
-    branchId: prototype.id,
-    surfaceKind: 'widget',
-    title: 'Widget (metadata only)',
-    descriptor: {
-      mode: 'code-based',
-      runtime: 'web-worker-v1',
-      sandboxPolicy: 'no-network-no-fs',
-      entryRef: 'artifact://widget-v1.js',
-    },
-    initialState: {},
-    actor: user,
+  universe.createSurface(workspace.id, prototype.id, {
+    actor: user, title: 'Widget (metadata only)', kind: 'widget',
+    descriptor: { mode: 'code-based', runtime: 'web-worker-v1', sandboxPolicy: 'no-network-no-fs', entryRef: 'artifact://widget-v1.js' },
   });
-  runtime.createSurface({
-    branchId: prototype.id,
-    surfaceKind: 'draft',
-    title: 'Prototype notes',
-    descriptor: {
-      mode: 'declarative',
-      dialect: 'iui-minimal/v1',
-      spec: { blocks: [{ type: 'text', text: 'Prototype output appears here.' }] },
-    },
-    initialState: { text: '' },
-    actor: user,
+  universe.createSurface(workspace.id, prototype.id, {
+    actor: user, title: 'Prototype notes', kind: 'draft',
+    descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [{ type: 'text', text: 'Prototype output appears here.' }] } },
   });
-  return runtime;
+  const discarded = universe.createSurface(workspace.id, prototype.id, {
+    actor: user, title: 'Discarded draft', kind: 'draft',
+    descriptor: { mode: 'declarative', dialect: 'iui-minimal/v1', spec: { blocks: [{ type: 'text', text: 'This draft was retired.' }] } },
+  }).value;
+  if (!constraints || !summary || !discarded) throw new Error('Explorer universe seed could not address its surfaces');
+  const canvas = universe.createCanvas(workspace.id, user, 'explorer-canvas');
+  const composed = universe.compose({ actor: user, canvasId: canvas.id, surfaceIds: [constraints.id, summary.id], expectedRevision: canvas.revision, correlationId: 'explorer-compose' });
+  if (composed.status !== 'applied') throw new Error(composed.message ?? 'Explorer canvas composition failed');
+  const linked = universe.connect({ actor: user, fromId: constraints.id, toId: summary.id, type: 'informs', expectedFromRevision: constraints.revision, expectedToRevision: summary.revision, id: 'explorer-link', correlationId: 'explorer-link' });
+  if (linked.status !== 'applied') throw new Error(linked.message ?? 'Explorer local link failed');
+  const selection = universe.selectSurface(summary.id, { kind: 'slot', value: 'text' }, user, 'explorer-selection');
+  universe.grant({ id: 'explorer-grant', actorId: 'explorer-agent', objectId: selection.id, actions: ['modify'], scope: 'selection', mode: 'shared', grantedBy: user });
+  const steering = universe.openSteering({ id: 'explorer-steering', actor: user, actorId: 'explorer-agent', targetId: selection.id, expectedRevision: selection.revision, intent: 'correct', mode: 'shared', grantId: 'explorer-grant', correlationId: 'explorer-steering' });
+  if (steering.status !== 'applied') throw new Error(steering.message ?? 'Explorer steering failed');
+  const checkpoint = universe.requestSteeringAction('explorer-steering', { actor: { kind: 'agent', id: 'explorer-agent' }, action: 'remove', payload: { targetId: discarded.id } });
+  if (checkpoint.status !== 'proposed') throw new Error(checkpoint.message ?? 'Explorer checkpoint failed');
+  const removed = universe.remove({ actor: user, objectId: discarded.id, expectedRevision: discarded.revision, correlationId: 'explorer-remove' });
+  if (removed.status !== 'applied') throw new Error(removed.message ?? 'Explorer tombstone failed');
+  return { universe, runtime };
 }
 
-function createOllamaDispatcher(
+async function createOllamaDispatcher(
   runtime: InteractionRuntime,
   model: string,
   port: number,
-): { dispatcher: RunDispatcher; dispose(): Promise<void> } {
+): Promise<{ dispatcher: RunDispatcher; dispose(): Promise<void> }> {
+  const connectModuleUrl = new URL('../../inference-connect/src/index.ts', import.meta.url).href;
+  const {
+    createConnectorRegistry,
+    createExecutionManager,
+    createOllamaConnector,
+  } = await import(connectModuleUrl);
   const consumerRef = 'inference-ui-explorer';
   const fingerprint = `fp-explorer-${model}`;
   const use: UseContext = {
@@ -146,7 +129,7 @@ function createOllamaDispatcher(
   });
   const connectors = createConnectorRegistry();
   connectors.register(connector);
-  const manager = createExecutionManager(connectors, async (request) => {
+  const manager = createExecutionManager(connectors, async (request: { binding: Binding }) => {
     const now = Date.now();
     const policy: UsagePolicy = {
       schemaVersion: 'usage-policy/v1',
@@ -245,24 +228,36 @@ async function main() {
   const dbPath = process.env.IUI_DB_PATH ?? join(mkdtempSync(join(tmpdir(), 'iui-explorer-')), 'explorer.sqlite');
   const store = openEventStore(dbPath);
 
+  const persistedUniverse = store.loadUniverseEvents().length > 0;
   const existing = store.listGraphs()[0];
-  const runtime = existing
-    ? InteractionRuntime.fromGraph(store.loadGraph(existing.graphId)!, { nextId })
-    : seedRuntime();
-  store.attachRuntime(runtime, { checkpointEvery: 25 });
+  let universe: AgentUniverse | undefined;
+  let runtime: InteractionRuntime;
+  if (persistedUniverse) {
+    universe = AgentUniverse.restore(store);
+    const workspaceId = [...universe.objects.values()].find((object) => object.type === 'workspace')?.id;
+    if (!workspaceId) throw new Error('Persisted universe has no workspace');
+    runtime = universe.runtimeFor(workspaceId);
+  } else if (existing) {
+    runtime = InteractionRuntime.fromGraph(store.loadGraph(existing.graphId)!, { nextId });
+    store.attachRuntime(runtime, { checkpointEvery: 25 });
+  } else {
+    const seeded = seedUniverse(store);
+    universe = seeded.universe;
+    runtime = seeded.runtime;
+  }
 
   let dispatcher: RunDispatcher;
   let dispose: () => Promise<void> = async () => {};
   if (mode === 'ollama-live') {
     const model = process.env.OLLAMA_MODEL ?? 'llama3.2:latest';
-    const ollama = createOllamaDispatcher(runtime, model, Number(process.env.OLLAMA_PORT ?? '11434'));
+    const ollama = await createOllamaDispatcher(runtime, model, Number(process.env.OLLAMA_PORT ?? '11434'));
     dispatcher = ollama.dispatcher;
     dispose = ollama.dispose;
   } else {
     dispatcher = createSimulatedDispatcher(runtime);
   }
 
-  const explorer = createExplorerServer({ runtime, assets: loadAssets(), runDispatcher: dispatcher, mode });
+  const explorer = createExplorerServer({ runtime, assets: loadAssets(), runDispatcher: dispatcher, mode, ...(universe ? { universe } : {}) });
   const actualPort = await explorer.listen(port);
   console.log(`Inference UI Explorer (${mode}) → http://127.0.0.1:${actualPort}`);
   console.log(`Event store: ${dbPath}`);

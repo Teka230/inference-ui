@@ -41,6 +41,7 @@ export interface LoadGraphOptions {
 
 export interface AttachRuntimeOptions {
   checkpointEvery?: number;
+  afterAppend?: (event: InteractionEvent, graph: InteractionGraph) => void;
 }
 
 export interface UniverseJournalEvent {
@@ -695,6 +696,7 @@ export function openEventStore(location: string): SqliteEventStore {
             title: graph.title,
             stateChecksum,
           });
+          options?.afterAppend?.(event, graph);
           if (saveCheckpoint) {
             const serialized = serializeGraph(graph);
             upsertCheckpointStmt.run(

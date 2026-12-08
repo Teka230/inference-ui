@@ -8,5 +8,6 @@ export * from './registry-bridge.ts';
 export * from './connect-bridge.ts';
 export * from './sqlite-store.ts';
 export * from './projection.ts';
+export * from './universe-projection.ts';
 export * from './explorer-server.ts';
 export * from './universe.ts';
