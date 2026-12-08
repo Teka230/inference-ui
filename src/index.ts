@@ -10,4 +10,6 @@ export * from './sqlite-store.ts';
 export * from './projection.ts';
 export * from './universe-projection.ts';
 export * from './explorer-server.ts';
+export * from './playground.ts';
+export * from './playground-server.ts';
 export * from './universe.ts';

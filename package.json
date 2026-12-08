@@ -16,6 +16,7 @@
     "example:iui6": "node --experimental-strip-types examples/iui-6-contextual-steering.ts",
     "example:iui7": "node --experimental-strip-types examples/iui-7-local-primitives.ts",
     "example:live-ollama": "node --experimental-strip-types examples/ecosystem-live-ollama.ts",
+    "playground": "node --experimental-strip-types examples/playground-demo.ts",
     "explorer": "node --experimental-strip-types examples/explorer-demo.ts",
     "explorer:ollama": "IUI_CONNECT_MODE=ollama-live node --experimental-strip-types examples/explorer-demo.ts",
     "typecheck": "tsc --noEmit --strict --types node --target ES2022 --module NodeNext --moduleResolution NodeNext --allowImportingTsExtensions src/*.ts examples/*.ts examples/support/*.ts tests/*.test.ts"

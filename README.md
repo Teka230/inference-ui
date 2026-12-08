@@ -25,9 +25,12 @@ npm run example:iui2
 npm run example:live-ollama
 npm run explorer
 npm run explorer:ollama
+npm run playground
 ```
 
 `npm run explorer` starts the deterministic simulated mode and does not load the sibling `inference-connect` repository. `npm run explorer:ollama` uses the live connector and requires that sibling checkout plus a local Ollama service. When the store holds an addressable universe, the page adds a read-only panel for workspaces, objects, grants, steerings, links and tombstones.
+
+`npm run playground` opens the document lab on `127.0.0.1:8791`. It uses the same runtime. The page keeps each paragraph and shows an inference result beside it. The graph stays visible in the Explorer.
 
 Strict TypeScript check (requires `tsc` + `@types/node` available in the environment):
 
